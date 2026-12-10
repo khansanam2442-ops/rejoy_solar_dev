@@ -102,6 +102,12 @@ async function createServerApp(httpServer?: http.Server) {
 
   // Request correlation ID + CORS + timing + anti-cache headers for dynamic API endpoints
   app.use((req, res, next) => {
+    if (req.url && req.url.includes('//')) {
+      const qIdx = req.url.indexOf('?');
+      const pathPart = (qIdx >= 0 ? req.url.slice(0, qIdx) : req.url).replace(/\/+/g, '/');
+      const queryPart = qIdx >= 0 ? req.url.slice(qIdx) : '';
+      req.url = (pathPart || '/') + queryPart;
+    }
     const reqStartedAt = process.hrtime.bigint();
     const incomingReqId = String(req.headers['x-request-id'] || '').replace(/[^a-zA-Z0-9_.:-]/g, '').slice(0, 64);
     const requestId = incomingReqId || `req_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
@@ -139,8 +145,7 @@ async function createServerApp(httpServer?: http.Server) {
         const parsed = new URL(rawOrigin);
         if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
         const reqHosts = [
-          String(req.headers.host || '').split(',')[0].trim().toLowerCase(),
-          String(req.headers['x-forwarded-host'] || '').split(',')[0].trim().toLowerCase()
+          String(req.headers.host || '').split(',')[0].trim().toLowerCase()
         ].filter(Boolean);
         if (reqHosts.includes(parsed.host.toLowerCase())) {
           return true;
@@ -518,10 +523,16 @@ async function createServerApp(httpServer?: http.Server) {
       console.warn(`[Pusher Server] NOT CONFIGURED - skipping Pusher broadcast for '${eventType}'`);
     }
 
-    // 2. Broadcast to all active Server-Sent Events subscribers
+    // 2. Broadcast to authorized active Server-Sent Events subscribers (supervisors or matching employee only)
     const sseMessage = `event: ${eventType}\ndata: ${JSON.stringify(data)}\n\n`;
+    const targetEntityId = String(data?.userId || data?.employeeId || '').trim();
     sseClients.forEach((client) => {
       try {
+        const isSup = Boolean((client as any).__workforceSupervisor);
+        const clientActor = (client as any).__workforceActor;
+        if (!isSup && (!clientActor || !isSelfWorkforceTarget(clientActor, targetEntityId))) {
+          return;
+        }
         client.write(sseMessage);
       } catch {
         sseClients.delete(client);
@@ -704,6 +715,28 @@ async function createServerApp(httpServer?: http.Server) {
     return undefined;
   }
 
+  const isWorkforceSupervisorActor = async (actor: any): Promise<boolean> => {
+    if (!actor) return false;
+    const roleUpper = String(actor.role || '').trim().toUpperCase();
+    if (['ADMIN', 'SUPER ADMIN', 'HR MANAGER', 'PROJECT MANAGER', 'SERVICE MANAGER'].includes(roleUpper)) {
+      return true;
+    }
+    return dbManager.hasAclPermission(actor.role, 'live_tracking.view', []).catch(() => false);
+  };
+
+  const filterWorkforceRecordsForActor = async (records: WorkforceRecord[], actor: any): Promise<WorkforceRecord[]> => {
+    if (await isWorkforceSupervisorActor(actor)) {
+      return records;
+    }
+    return records.filter((rec) =>
+      Boolean(
+        (rec.userId && isSelfWorkforceTarget(actor, rec.userId)) ||
+        (rec.employeeId && isSelfWorkforceTarget(actor, rec.employeeId)) ||
+        (rec.employeeCode && isSelfWorkforceTarget(actor, rec.employeeCode))
+      )
+    );
+  };
+
   // Admin/Staff Load: Fetch Verified Active Field Employees' Latest Known Locations & Presence
   app.get(['/api/workforce/locations', '/api/workforce/status', '/api/locations'], async (req, res) => {
     const actor = await authenticateStaffSession(req, res);
@@ -720,12 +753,14 @@ async function createServerApp(httpServer?: http.Server) {
         }
       });
 
+      const scopedRecords = await filterWorkforceRecordsForActor(dbRecords, actor);
+
       res.json({
         success: true,
-        count: dbRecords.length,
-        locations: dbRecords,
-        workforce: dbRecords,
-        users: dbRecords
+        count: scopedRecords.length,
+        locations: scopedRecords,
+        workforce: scopedRecords,
+        users: scopedRecords
       });
     } catch (err: any) {
       const isUnavailable = err?.code === 'DB_UNAVAILABLE' || err?.statusCode === 503 || err?.name === 'DbConnectionError';
@@ -748,6 +783,7 @@ async function createServerApp(httpServer?: http.Server) {
     const actor = await authenticateStaffSession(req, res);
     if (!actor) return;
 
+    const isSup = await isWorkforceSupervisorActor(actor);
     let initialList: WorkforceRecord[] = [];
     try {
       const dbRecords = await dbManager.getWorkforceLocations();
@@ -757,9 +793,9 @@ async function createServerApp(httpServer?: http.Server) {
           workforceState.set(rec.userId, rec);
         }
       });
-      initialList = dbRecords;
+      initialList = await filterWorkforceRecordsForActor(dbRecords, actor);
     } catch {
-      initialList = Array.from(workforceState.values());
+      initialList = await filterWorkforceRecordsForActor(Array.from(workforceState.values()), actor);
     }
 
     res.writeHead(200, {
@@ -771,6 +807,8 @@ async function createServerApp(httpServer?: http.Server) {
 
     res.write(`event: workforce.snapshot\ndata: ${JSON.stringify(initialList)}\n\n`);
 
+    (res as any).__workforceActor = actor;
+    (res as any).__workforceSupervisor = isSup;
     sseClients.add(res);
 
     req.on('close', () => {
@@ -1224,6 +1262,9 @@ async function createServerApp(httpServer?: http.Server) {
     });
   });
 
+  const isTopAdminRole = (role: unknown): boolean =>
+    ['ADMIN', 'SUPER ADMIN'].includes(String(role || '').trim().toUpperCase());
+
   // Create Employee Login Account endpoint (Persisted to MySQL solar_users and solar_employee)
   app.post(['/api/admin/create-employee-account', '/api/admin/create-user'], async (req, res) => {
     try {
@@ -1249,6 +1290,26 @@ async function createServerApp(httpServer?: http.Server) {
       const uid = (id && typeof id === 'string' && id.trim())
         ? id.trim()
         : `usr-${employeeCode ? String(employeeCode).toLowerCase().replace(/[^a-z0-9_-]/g, '') : Date.now()}`;
+
+      if (!isTopAdminRole(actor.role) && isTopAdminRole(cleanRole)) {
+        res.status(403).json({
+          success: false,
+          message: 'Access denied: Only Administrators can provision Admin or Super Admin accounts.'
+        });
+        return;
+      }
+      if (!isTopAdminRole(actor.role)) {
+        const existingTarget = (await dbManager.findUserByIdOrEmail(uid).catch(() => null))
+          || (await dbManager.findUserByIdOrEmail(cleanEmail).catch(() => null));
+        if (existingTarget && isTopAdminRole(existingTarget.role)) {
+          res.status(403).json({
+            success: false,
+            message: 'Access denied: Only Administrators can modify or overwrite Administrator accounts.'
+          });
+          return;
+        }
+      }
+
       const rawFw = isFieldWorker !== undefined ? isFieldWorker : is_field_worker;
       const resolvedFieldWorker = rawFw !== undefined ? Boolean(rawFw === true || rawFw === 1 || rawFw === 'true' || rawFw === '1') : undefined;
 
@@ -1265,7 +1326,7 @@ async function createServerApp(httpServer?: http.Server) {
         designation: designation || cleanRole,
         ...(resolvedFieldWorker !== undefined ? { isFieldWorker: resolvedFieldWorker } : {}),
         status: 'ACTIVE'
-      });
+      }, { actor });
 
       // Save corresponding employee record to MySQL
       await dbManager.saveEmployee({
@@ -1285,7 +1346,7 @@ async function createServerApp(httpServer?: http.Server) {
         loginEnabled: true,
         account_status: 'ACTIVE',
         status: 'ACTIVE'
-      });
+      }, actor);
 
       res.status(201).json({
         success: true,
@@ -1294,9 +1355,10 @@ async function createServerApp(httpServer?: http.Server) {
       });
     } catch (err: any) {
       console.error('[Create Employee Account Error]:', err?.message || err);
-      res.status(400).json({
+      const status = typeof err?.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 600 ? err.statusCode : 400;
+      res.status(status).json({
         success: false,
-        message: scrubClientErrorMessage(err, 'Failed to create user account.', 400)
+        message: scrubClientErrorMessage(err, 'Failed to create user account.', status)
       });
     }
   });
@@ -1314,9 +1376,22 @@ async function createServerApp(httpServer?: http.Server) {
         return;
       }
 
-      // If password update requested, update via bcrypt
-      if (password && typeof password === 'string' && password.trim().length >= 6) {
-        await dbManager.updateUserPassword(uid, password.trim());
+      if (!isTopAdminRole(actor.role)) {
+        if (isTopAdminRole(systemRole || role)) {
+          res.status(403).json({
+            success: false,
+            message: 'Access denied: Only Administrators can assign Admin or Super Admin privileges.'
+          });
+          return;
+        }
+        const existingTarget = await dbManager.findUserByIdOrEmail(uid).catch(() => null);
+        if (existingTarget && isTopAdminRole(existingTarget.role)) {
+          res.status(403).json({
+            success: false,
+            message: 'Access denied: Only Administrators can modify or reset Administrator accounts.'
+          });
+          return;
+        }
       }
 
       const statusValue = typeof disabled === 'boolean' ? (disabled ? 'DISABLED' : 'ACTIVE') : undefined;
@@ -1334,7 +1409,12 @@ async function createServerApp(httpServer?: http.Server) {
         userUpdates.isFieldWorker = Boolean(rawFw === true || rawFw === 1 || rawFw === 'true' || rawFw === '1');
       }
 
-      await dbManager.saveUser(userUpdates, { updateOnly: true });
+      await dbManager.saveUser(userUpdates, { updateOnly: true, actor });
+
+      // Update password only after saveUser verifies target existence & authorization
+      if (password && typeof password === 'string' && password.trim().length >= 6) {
+        await dbManager.updateUserPassword(uid, password.trim());
+      }
 
       res.json({
         success: true,

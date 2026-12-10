@@ -31,7 +31,7 @@ const PRIV_WORKFORCE_HISTORY_ROLES = new Set([
 ]);
 
 function normalizeRoutePath(rawPath: string): string {
-  const withoutQuery = String(rawPath || '/').split('?')[0];
+  const withoutQuery = String(rawPath || '/').split('?')[0].replace(/\/+/g, '/');
   const trimmed = withoutQuery.replace(/\/+$/, '');
   return trimmed || '/';
 }

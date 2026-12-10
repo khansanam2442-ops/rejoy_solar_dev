@@ -1509,16 +1509,38 @@ function accCreateCreditorPhp($pdo, $data, $actor) {
     }
 }
 
-function accRequireViewerPhp($actor) {
-    $roleUpper = strtoupper(trim((string)($actor['role'] ?? '')));
+function accRequireViewerPhp($actor, $pdo = null) {
+    $role = trim((string)($actor['role'] ?? ''));
+    $roleUpper = strtoupper($role);
     $acctType = strtoupper(trim((string)($actor['accountType'] ?? '')));
     if ($acctType === 'CUSTOMER' || $roleUpper === 'CUSTOMER') {
         http_response_code(403);
         echo json_encode(['success' => false, 'message' => 'Access denied: Customer accounts cannot access internal accounting.']);
         exit;
     }
-    $allowed = ['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT', 'PROJECT MANAGER', 'SALES MANAGER', 'HR MANAGER'];
-    if (!in_array($roleUpper, $allowed, true)) {
+    $fallbackAllowed = ['Admin', 'Super Admin', 'Accountant', 'Project Manager', 'Sales Manager', 'HR Manager'];
+    $hasAccess = $pdo && function_exists('hasAclPermissionPhp')
+        ? hasAclPermissionPhp(
+            $pdo,
+            $role,
+            [
+                'finance.view',
+                'finance.banking',
+                'finance.journals',
+                'finance.reports',
+                'finance.expenses',
+                'finance.receipts',
+                'finance.invoices',
+                'finance.vendors',
+                'finance.accounting',
+                'accounting.view',
+                'accounting.manage',
+                'reports.financial'
+            ],
+            $fallbackAllowed
+        )
+        : in_array($roleUpper, array_map('strtoupper', $fallbackAllowed), true);
+    if (!$hasAccess) {
         http_response_code(403);
         echo json_encode(['success' => false, 'message' => 'Access denied: Finance module privileges required.']);
         exit;
@@ -6117,14 +6139,9 @@ function accHandleEmployeeExpenseClaimsRoutePhp($pdo, $cleanPath, $method, $body
 function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
     ensureAccountingTablesPhp($pdo);
 
+    accRequireViewerPhp($actor, $pdo);
+
     if ($cleanPath === '/accounting/bank-accounts/search' && $method === 'GET') {
-        $role = trim((string)($actor['role'] ?? ''));
-        $acctType = strtoupper(trim((string)($actor['accountType'] ?? '')));
-        if ($acctType === 'CUSTOMER' || strtoupper($role) === 'CUSTOMER') {
-            http_response_code(403);
-            echo json_encode(['success' => false, 'message' => 'Access denied.']);
-            exit;
-        }
         $res = accSearchBankAccountsPhp($pdo, [
             'q' => isset($_GET['q']) ? (string)$_GET['q'] : '',
             'page' => isset($_GET['page']) ? intval($_GET['page']) : 1,
@@ -6140,18 +6157,9 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
     }
 
     if ($cleanPath === '/accounting/bank-accounts' && $method === 'GET') {
-        $role = trim((string)($actor['role'] ?? ''));
-        $acctType = strtoupper(trim((string)($actor['accountType'] ?? '')));
-        if ($acctType === 'CUSTOMER' || strtoupper($role) === 'CUSTOMER') {
-            http_response_code(403);
-            echo json_encode(['success' => false, 'message' => 'Access denied.']);
-            exit;
-        }
         echo json_encode(['success' => true, 'data' => accGetBankAccountsPhp($pdo)]);
         exit;
     }
-
-    accRequireViewerPhp($actor);
 
     try {
         if ($cleanPath === '/accounting/workspace' && $method === 'GET') {

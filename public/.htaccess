@@ -82,8 +82,8 @@
   ExpiresByType font/woff "access plus 1 year"
 </IfModule>
 
-# Protect sensitive files, SQL dumps, logs, and server source files from web access
-<FilesMatch "(?:^\.(?:env|git|cache|htaccess)|(?:\.(?:sql|log|bak|old|orig|ini|sh|md|ts|tsx|cjs|json\.bak)$)|^(?:composer\.(?:json|lock)|package(?:-lock)?\.json)$)">
+# Protect sensitive files, SQL dumps, logs, internal accounting library, and server source files from web access
+<FilesMatch "(?:^accounting\.php$|^\.(?:env|git|cache|htaccess)|(?:\.(?:sql|log|bak|old|orig|ini|sh|md|ts|tsx|cjs|json\.bak)$)|^(?:composer\.(?:json|lock)|package(?:-lock)?\.json)$)">
   <IfModule mod_authz_core.c>
     Require all denied
   </IfModule>

@@ -5642,7 +5642,7 @@ class MySqlDatabaseManager {
     });
   }
 
-  public async saveEmployee(emp: any): Promise<any> {
+  public async saveEmployee(emp: any, actor?: any): Promise<any> {
     this.assertDbConnected();
     const item = { ...emp };
     if (!item.id) item.id = `emp-${Date.now()}`;
@@ -5687,8 +5687,34 @@ class MySqlDatabaseManager {
       existing?.login_enabled !== undefined ? Boolean(existing.login_enabled) : true
     ) ? 1 : 0;
     const authUid = item.authUid ?? item.auth_uid ?? existing?.auth_uid ?? item.id;
-    const systemRole = item.systemRole ?? item.system_role ?? existing?.system_role ?? 'Super Admin';
+    const systemRole = item.systemRole ?? item.system_role ?? existing?.system_role ?? 'Site Survey Engineer';
     const assignedRole = item.assignedRole ?? item.assigned_role ?? existing?.assigned_role ?? systemRole;
+
+    const isPrivilegedAdminRole = (r: unknown) => ['ADMIN', 'SUPER ADMIN'].includes(String(r || '').trim().toUpperCase());
+    if (actor && !isPrivilegedAdminRole(actor.role)) {
+      if (isPrivilegedAdminRole(systemRole) || isPrivilegedAdminRole(assignedRole)) {
+        const err: any = new Error('Forbidden: Only Administrators can create or assign Admin or Super Admin roles.');
+        err.statusCode = 403;
+        throw err;
+      }
+      if (existing && (isPrivilegedAdminRole(existing.system_role) || isPrivilegedAdminRole(existing.assigned_role))) {
+        const err: any = new Error('Forbidden: Only Administrators can modify Administrator employee records.');
+        err.statusCode = 403;
+        throw err;
+      }
+      if (this.pool) {
+        const [linkedAdmins]: any = await this.pool.query(
+          'SELECT id, role FROM `solar_users` WHERE (`id` IN (?, ?) OR (LOWER(`email`) = ? AND `email` != "")) LIMIT 5',
+          [item.id, authUid, email]
+        ).catch(() => [[]]);
+        if (Array.isArray(linkedAdmins) && linkedAdmins.some((u: any) => isPrivilegedAdminRole(u?.role))) {
+          const err: any = new Error('Forbidden: Only Administrators can modify Administrator accounts.');
+          err.statusCode = 403;
+          throw err;
+        }
+      }
+    }
+
     const isFieldWorker = this.parseBoolFlag(
       item.isFieldWorker !== undefined ? item.isFieldWorker : item.is_field_worker,
       Boolean(existing?.is_field_worker)
@@ -5992,11 +6018,12 @@ class MySqlDatabaseManager {
     return savedEmp;
   }
 
-  public async deleteEmployee(id: string): Promise<boolean> {
+  public async deleteEmployee(id: string, actor?: any): Promise<boolean> {
     this.assertDbConnected();
     const matchedIds = new Set<string>([id]);
     const matchedEmails = new Set<string>();
     const matchedCodes = new Set<string>();
+    const targetRoles = new Set<string>();
 
     const collect = (val: any, target: Set<string>, lower = false) => {
       const clean = String(val || '').trim();
@@ -6023,7 +6050,7 @@ class MySqlDatabaseManager {
       if (empBaseType !== 'NONE') {
         try {
           const [eRows]: any = await this.pool.query(
-            'SELECT id, auth_uid, employee_code, email FROM `solar_employee` WHERE `id` = ? OR `auth_uid` = ? OR `employee_code` = ? LIMIT 5',
+            'SELECT id, auth_uid, employee_code, email, system_role, assigned_role FROM `solar_employee` WHERE `id` = ? OR `auth_uid` = ? OR `employee_code` = ? LIMIT 5',
             [id, id, id]
           );
           for (const r of (eRows || [])) {
@@ -6031,6 +6058,8 @@ class MySqlDatabaseManager {
             collect(r.auth_uid, matchedIds);
             collect(r.employee_code, matchedCodes);
             collect(r.email, matchedEmails, true);
+            collect(r.system_role, targetRoles, true);
+            collect(r.assigned_role, targetRoles, true);
           }
         } catch {}
       }
@@ -6038,15 +6067,24 @@ class MySqlDatabaseManager {
       if (usersType !== 'NONE') {
         try {
           const [uRows]: any = await this.pool.query(
-            'SELECT id, employee_id, email FROM `solar_users` WHERE `id` = ? OR `employee_id` = ? LIMIT 5',
+            'SELECT id, employee_id, email, role FROM `solar_users` WHERE `id` = ? OR `employee_id` = ? LIMIT 5',
             [id, id]
           );
           for (const r of (uRows || [])) {
             collect(r.id, matchedIds);
             collect(r.employee_id, matchedCodes);
             collect(r.email, matchedEmails, true);
+            collect(r.role, targetRoles, true);
           }
         } catch {}
+      }
+
+      if (actor && !['ADMIN', 'SUPER ADMIN'].includes(String(actor.role || '').trim().toUpperCase())) {
+        if (targetRoles.has('admin') || targetRoles.has('super admin')) {
+          const err: any = new Error('Forbidden: Only Administrators can delete Administrator accounts.');
+          err.statusCode = 403;
+          throw err;
+        }
       }
 
       const idList = Array.from(matchedIds);
@@ -15365,10 +15403,11 @@ class MySqlDatabaseManager {
     });
   }
 
-  public async saveUser(item: any, options?: { updateOnly?: boolean }): Promise<any> {
+  public async saveUser(item: any, options?: { updateOnly?: boolean; actor?: any }): Promise<any> {
     this.assertDbConnected();
     const cleanEmail = (item.email || '').toLowerCase().trim();
     const isUpdateOnly = Boolean(options?.updateOnly);
+    const actor = options?.actor;
     const reqEmpCode = String(item.employeeId ?? item.employee_id ?? item.employeeCode ?? '').trim();
 
     // Find existing user in solar_users OR linked employee record in solar_employee
@@ -15443,7 +15482,17 @@ class MySqlDatabaseManager {
       hasNewPassword = true;
     }
 
-    const role = item.role ?? item.systemRole ?? existing?.role ?? existingEmployee?.system_role ?? 'Super Admin';
+    const role = item.role ?? item.systemRole ?? existing?.role ?? existingEmployee?.system_role ?? 'Site Survey Engineer';
+
+    const isPrivAdmin = (r: unknown) => ['ADMIN', 'SUPER ADMIN'].includes(String(r || '').trim().toUpperCase());
+    if (actor && !isPrivAdmin(actor.role)) {
+      if (isPrivAdmin(role) || isPrivAdmin(existing?.role) || isPrivAdmin(existingEmployee?.system_role)) {
+        const err: any = new Error('Forbidden: Only Administrators can provision or modify Admin accounts.');
+        err.statusCode = 403;
+        throw err;
+      }
+    }
+
     const phone = item.phone ?? existing?.phone ?? existingEmployee?.phone ?? '';
     const department = item.department ?? existing?.department ?? existingEmployee?.department ?? 'Operations';
     const designation = item.designation ?? existing?.designation ?? existingEmployee?.designation ?? '';
@@ -15894,7 +15943,7 @@ class MySqlDatabaseManager {
       case 'leads': return this.saveLead(item);
       case 'projects': return this.saveProject(item);
       case 'employee':
-      case 'employees': return this.saveEmployee(item);
+      case 'employees': return this.saveEmployee(item, actor);
       case 'payments': return this.savePayment(item);
       case 'expenses': return this.saveExpense(item);
       case 'products': return this.saveProduct(item);
@@ -15914,7 +15963,7 @@ class MySqlDatabaseManager {
       case 'service_tickets': return this.saveServiceTicket(item);
       case 'amc_contracts': return this.saveAMCContract(item);
       case 'notifications': return this.saveNotification(item);
-      case 'users': return this.saveUser(item);
+      case 'users': return this.saveUser(item, { actor });
       case 'settings': return this.saveSettings(item);
       case 'acl_config': return this.saveAclConfig(item);
       case 'acl_audit_logs': return this.addAclAuditLog(item);
@@ -15935,7 +15984,7 @@ class MySqlDatabaseManager {
       case 'employee':
       case 'employees':
       case 'solar_employee':
-      case 'solar_employees': return this.deleteEmployee(id);
+      case 'solar_employees': return this.deleteEmployee(id, actor);
       case 'payments': return this.deletePayment(id);
       case 'expenses': return this.deleteExpense(id);
       case 'products': return this.deleteProduct(id);
@@ -17243,7 +17292,7 @@ class MySqlDatabaseManager {
       quotations: () => this.getQuotations(),
       surveys: () => this.getSurveys(),
       boms: () => this.getBOMs(),
-      warehouses: () => this.getWarehouses(),
+      warehouses: () => (isCustomer ? Promise.resolve([]) : this.getWarehouses()),
       stock_movements: () => (isCustomer ? Promise.resolve([]) : this.getStockMovements()),
       stock_audits: () => (isCustomer ? Promise.resolve([]) : this.getStockAudits()),
       service_tickets: () => this.getServiceTickets(),
