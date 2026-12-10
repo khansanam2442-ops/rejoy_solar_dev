@@ -13,7 +13,7 @@
   RewriteRule ^api(/.*)?$ api/index.php [QSA,L]
 
   # 2. Route protected /uploads/* paths through PHP auth/IDOR streamer before checking physical disk files
-  RewriteCond %{REQUEST_URI} ^/uploads/(employees|projects|purchase-bills)/.+$ [NC]
+  RewriteCond %{REQUEST_URI} ^/uploads/(employees|projects|purchase-bills|expense-claims)/.+$ [NC]
   RewriteRule ^uploads/(.*)$ api/index.php [QSA,L]
 
   # 3. If the request matches a physical file or directory that exists, serve directly
@@ -83,7 +83,7 @@
 </IfModule>
 
 # Protect sensitive files, SQL dumps, logs, and server source files from web access
-<FilesMatch "(?:^\.(?:env|git|cache|htaccess)|(?:\.(?:sql|log|bak|old|orig|ini|sh|md|ts|cjs|json\.bak)$))">
+<FilesMatch "(?:^\.(?:env|git|cache|htaccess)|(?:\.(?:sql|log|bak|old|orig|ini|sh|md|ts|tsx|cjs|json\.bak)$)|^(?:composer\.(?:json|lock)|package(?:-lock)?\.json)$)">
   <IfModule mod_authz_core.c>
     Require all denied
   </IfModule>

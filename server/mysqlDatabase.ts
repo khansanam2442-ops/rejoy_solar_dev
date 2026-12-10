@@ -10,6 +10,12 @@ import { ensureLocalMySqlRunning } from './mysqlDaemon';
 import { authService } from './services/authService';
 import { accountingService } from './services/accountingService';
 import {
+  filterExpensesForActor,
+  filterPayslipsForActor,
+  sanitizeEmployeesForActor,
+  sanitizeSettingsForCustomer
+} from './middleware/security';
+import {
   EmailSettingsRecord,
   SanitizedEmailSettings,
   SmtpSecurity,
@@ -1790,6 +1796,42 @@ class MySqlDatabaseManager {
       // Fallback safely
     }
     return false;
+  }
+
+  public async hasAclPermission(
+    role: string,
+    permissionIds: string | string[],
+    fallbackRoles: string[] = []
+  ): Promise<boolean> {
+    const cleanRole = String(role || '').trim();
+    const roleUpper = cleanRole.toUpperCase();
+    if (!roleUpper) return false;
+    if (roleUpper === 'ADMIN' || roleUpper === 'SUPER ADMIN') return true;
+    if (roleUpper === 'CUSTOMER' || roleUpper === 'CLIENT') return false;
+
+    const perms = Array.isArray(permissionIds) ? permissionIds : [permissionIds];
+    try {
+      if (this.isConnected && this.pool) {
+        const [rows]: any = await this.pool.query(
+          'SELECT `config_json` FROM `solar_acl_config` WHERE `id` = ? LIMIT 1',
+          ['master_acl_config']
+        );
+        const rawJson = rows?.[0]?.config_json;
+        if (rawJson) {
+          const parsed = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
+          if (parsed && typeof parsed === 'object') {
+            const matchedKey = Object.keys(parsed).find(k => k.toUpperCase() === roleUpper);
+            if (matchedKey && parsed[matchedKey] && typeof parsed[matchedKey] === 'object') {
+              return perms.some(pid => Boolean(parsed[matchedKey][pid]));
+            }
+          }
+        }
+      }
+    } catch {
+      // Fallback safely to built-in role defaults
+    }
+
+    return fallbackRoles.map(r => r.toUpperCase()).includes(roleUpper);
   }
 
   private async logCustomerAudit(
@@ -17172,9 +17214,15 @@ class MySqlDatabaseManager {
       customers: () => this.getCustomers(),
       leads: () => (isCustomer ? Promise.resolve([]) : this.getLeads()),
       projects: () => this.getProjects({ summary: summaryProjects }),
-      employees: () => (isCustomer ? Promise.resolve([]) : this.getEmployees()),
+      employees: () =>
+        isCustomer
+          ? Promise.resolve([])
+          : this.getEmployees().then(list => (actor ? sanitizeEmployeesForActor(list, actor) : list)),
       payments: () => this.getPayments(),
-      expenses: () => (isCustomer ? Promise.resolve([]) : this.getExpenses()),
+      expenses: () =>
+        isCustomer
+          ? Promise.resolve([])
+          : this.getExpenses().then(list => (actor ? filterExpensesForActor(list, actor) : list)),
       products: () => this.getProducts(),
       product_packages: () => (isCustomer ? Promise.resolve([]) : this.getProductPackages().catch(() => [])),
       vendors: () => (isCustomer ? Promise.resolve([]) : this.getVendors()),
@@ -17187,7 +17235,10 @@ class MySqlDatabaseManager {
         isCustomer
           ? Promise.resolve([])
           : this.getAttendance({ summaryOnly: summaryProjects, restrictedEmployee: restrictedBootAttendanceEmployee }),
-      payslips: () => (isCustomer ? Promise.resolve([]) : this.getPayslips()),
+      payslips: () =>
+        isCustomer
+          ? Promise.resolve([])
+          : this.getPayslips().then(list => (actor ? filterPayslipsForActor(list, actor) : list)),
       holidays: () => this.getHolidays(),
       quotations: () => this.getQuotations(),
       surveys: () => this.getSurveys(),
@@ -17198,9 +17249,10 @@ class MySqlDatabaseManager {
       service_tickets: () => this.getServiceTickets(),
       amc_contracts: () => this.getAMCContracts(),
       notifications: () => this.getNotifications(),
-      users: () => (isCustomer ? Promise.resolve([]) : this.getUsers()),
-      settings: () => this.getSettings(),
-      acl_config: () => this.getAclConfig(),
+      users: () => (isCustomer || !isAdminOrHrRole ? Promise.resolve([]) : this.getUsers()),
+      settings: () =>
+        this.getSettings().then(s => (isCustomer ? sanitizeSettingsForCustomer(s) : s)),
+      acl_config: () => (isCustomer ? Promise.resolve([]) : this.getAclConfig()),
       acl_audit_logs: () => (isCustomer || !isAdminRole ? Promise.resolve([]) : this.getAclAuditLogs())
     };
 

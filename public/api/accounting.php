@@ -6100,8 +6100,16 @@ function accHandleEmployeeExpenseClaimsRoutePhp($pdo, $cleanPath, $method, $body
         exit;
     } catch (Exception $e) {
         $errCode = intval($e->getCode());
-        http_response_code(($errCode >= 400 && $errCode <= 599) ? $errCode : 400);
-        echo json_encode(['success' => false, 'message' => $e->getMessage(), 'error' => $e->getMessage()]);
+        $httpStatus = ($errCode >= 400 && $errCode <= 599) ? $errCode : 400;
+        if ($httpStatus >= 500 || $errCode === 0) {
+            error_log('[RejoyAPI][ExpenseClaims] ' . $e->getMessage());
+        }
+        $rawMsg = trim((string)$e->getMessage());
+        $safeMsg = function_exists('scrubErrorMessagePhp')
+            ? scrubErrorMessagePhp($rawMsg, 'Unable to process expense claim request.')
+            : (preg_match('/SQLSTATE|ER_[A-Z0-9_]+|Unknown column|Table .* doesn\'t exist|Duplicate entry|`solar_[a-z0-9_]+`/i', $rawMsg) ? 'Unable to process expense claim request.' : ($rawMsg ?: 'Unable to process expense claim request.'));
+        http_response_code($httpStatus);
+        echo json_encode(['success' => false, 'message' => $safeMsg, 'error' => $safeMsg]);
         exit;
     }
 }
@@ -8073,8 +8081,16 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
         exit;
     } catch (Exception $e) {
         $errCode = intval($e->getCode());
-        http_response_code(($errCode >= 400 && $errCode <= 599) ? $errCode : 400);
-        echo json_encode(['success' => false, 'message' => $e->getMessage(), 'error' => $e->getMessage()]);
+        $httpStatus = ($errCode >= 400 && $errCode <= 599) ? $errCode : 400;
+        if ($httpStatus >= 500 || $errCode === 0) {
+            error_log('[RejoyAPI][Accounting] ' . $e->getMessage());
+        }
+        $rawMsg = trim((string)$e->getMessage());
+        $safeMsg = function_exists('scrubErrorMessagePhp')
+            ? scrubErrorMessagePhp($rawMsg, 'Unable to process accounting request.')
+            : (preg_match('/SQLSTATE|ER_[A-Z0-9_]+|Unknown column|Table .* doesn\'t exist|Duplicate entry|`solar_[a-z0-9_]+`/i', $rawMsg) ? 'Unable to process accounting request.' : ($rawMsg ?: 'Unable to process accounting request.'));
+        http_response_code($httpStatus);
+        echo json_encode(['success' => false, 'message' => $safeMsg, 'error' => $safeMsg]);
         exit;
     }
 }

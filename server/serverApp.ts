@@ -14,7 +14,8 @@ import { GoogleGenAI } from '@google/genai';
 import { apiRouter, extractSessionToken, isCustomerUser } from './routes/apiRouter';
 import { dbManager } from './mysqlDatabase';
 import { authService } from './services/authService';
-import { verifyToken } from './services/tokenService';
+import { isOpaqueSessionToken, isTokenRevoked, verifyToken } from './services/tokenService';
+import { isSelfWorkforceTarget, scrubClientErrorMessage } from './middleware/security';
 
 function cleanEnv(val?: string | null): string {
   if (!val) return '';
@@ -172,6 +173,9 @@ async function createServerApp(httpServer?: http.Server) {
     }
     res.setHeader('Vary', 'Origin, Cookie, Authorization, Accept-Encoding');
 
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+
     if (req.path.startsWith('/api') || req.path.startsWith('/auth')) {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0');
       res.setHeader('Pragma', 'no-cache');
@@ -254,13 +258,13 @@ async function createServerApp(httpServer?: http.Server) {
   // Helper to resolve an authenticated user session on direct Express routes
   const resolveSessionUser = async (req: express.Request): Promise<any | null> => {
     const token = extractSessionToken(req);
-    if (!token) return null;
+    if (!token || isTokenRevoked(token)) return null;
     await dbManager.ensureConnected().catch(() => false);
     const pool = dbManager.getPool();
     if (pool) {
       const val = await authService.validateSession(pool, token).catch(() => ({ valid: false, user: null, reason: undefined }));
       if (val.valid && val.user) return val.user;
-      if (val.reason === 'DISABLED' || val.reason === 'EXPIRED') return null;
+      if (val.reason === 'DISABLED' || val.reason === 'EXPIRED' || isOpaqueSessionToken(token)) return null;
     }
     const jwtVal = verifyToken(token);
     if (jwtVal.valid && jwtVal.payload) {
@@ -531,7 +535,7 @@ async function createServerApp(httpServer?: http.Server) {
     res: express.Response
   ): Promise<{ id: string; email: string; role: string; employeeId?: string; name?: string } | null> {
     const token = extractSessionToken(req);
-    if (!token) {
+    if (!token || isTokenRevoked(token)) {
       res.status(401).json({ success: false, error: 'Authentication required for workforce tracking.' });
       return null;
     }
@@ -544,7 +548,7 @@ async function createServerApp(httpServer?: http.Server) {
       else if (val.reason === 'DISABLED') {
         res.status(403).json({ success: false, error: 'Account is disabled.' });
         return null;
-      } else if (val.reason === 'EXPIRED') {
+      } else if (val.reason === 'EXPIRED' || isOpaqueSessionToken(token)) {
         res.status(401).json({ success: false, error: 'Invalid or expired session.' });
         return null;
       }
@@ -631,8 +635,10 @@ async function createServerApp(httpServer?: http.Server) {
     }
   }, 15000);
 
-  // Pusher Public Client Configuration
-  app.get('/api/pusher/config', (_req, res) => {
+  // Pusher Client Configuration (Authenticated Staff Only)
+  app.get('/api/pusher/config', async (req, res) => {
+    const actor = await authenticateStaffSession(req, res);
+    if (!actor) return;
     const { key, cluster } = getPusherConfig();
     if (key) {
       res.json({
@@ -654,8 +660,10 @@ async function createServerApp(httpServer?: http.Server) {
     }
   });
 
-  // Pusher Production Diagnostic Status
-  app.get('/api/pusher/status', (_req, res) => {
+  // Pusher Production Diagnostic Status (Authenticated Staff Only)
+  app.get('/api/pusher/status', async (req, res) => {
+    const actor = await authenticateStaffSession(req, res);
+    if (!actor) return;
     const { appId, key, secret, cluster } = getPusherConfig();
     const serverConfigured = Boolean(appId && key && secret);
     res.json({
@@ -730,7 +738,7 @@ async function createServerApp(httpServer?: http.Server) {
       res.status(statusCode).json({
         success: false,
         code: isUnavailable ? 'DB_UNAVAILABLE' : 'SERVER_ERROR',
-        error: err?.message || 'Failed to fetch workforce locations from MySQL.'
+        error: scrubClientErrorMessage(err, 'Failed to fetch workforce locations from MySQL.', statusCode)
       });
     }
   });
@@ -770,21 +778,29 @@ async function createServerApp(httpServer?: http.Server) {
     });
   });
 
-  // Recent GPS coordinate history for an employee
+  // Recent GPS coordinate history for an employee (Self or Admin/HR/Service Manager only)
   app.get('/api/workforce/history/:employeeId', async (req, res) => {
     const actor = await authenticateStaffSession(req, res);
     if (!actor) return;
 
     try {
       const targetId = String(req.params.employeeId || '').trim();
+      if (!isSelfWorkforceTarget(actor, targetId)) {
+        res.status(403).json({
+          success: false,
+          error: 'Access denied: You can only view your own workforce location history.'
+        });
+        return;
+      }
       const limit = Number(req.query.limit || 50);
       const history = await dbManager.getWorkforceLocationHistory(targetId, limit);
       res.json({ success: true, count: history.length, history });
     } catch (err: any) {
       const isUnavailable = err?.code === 'DB_UNAVAILABLE' || err?.statusCode === 503 || err?.name === 'DbConnectionError';
-      res.status(isUnavailable ? 503 : 500).json({
+      const statusCode = isUnavailable ? 503 : 500;
+      res.status(statusCode).json({
         success: false,
-        error: err?.message || 'Failed to load workforce location history.'
+        error: scrubClientErrorMessage(err, 'Failed to load workforce location history.', statusCode)
       });
     }
   });
@@ -908,8 +924,12 @@ async function createServerApp(httpServer?: http.Server) {
       });
     } catch (err: any) {
       const isUnavailable = err?.code === 'DB_UNAVAILABLE' || err?.statusCode === 503 || err?.name === 'DbConnectionError';
+      const statusCode = isUnavailable ? 503 : 500;
       console.error('[Heartbeat Error]:', err);
-      res.status(isUnavailable ? 503 : 500).json({ success: false, error: err?.message || 'Error processing heartbeat' });
+      res.status(statusCode).json({
+        success: false,
+        error: scrubClientErrorMessage(err, 'Error processing heartbeat', statusCode)
+      });
     }
   });
 
@@ -959,7 +979,7 @@ async function createServerApp(httpServer?: http.Server) {
 
       res.json({ success: true, online: false, isOnline: false, message: 'User presence set to offline.' });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err?.message || 'Error updating offline presence' });
+      res.status(500).json({ success: false, error: scrubClientErrorMessage(err, 'Error updating offline presence', 500) });
     }
   });
 
@@ -1094,10 +1114,11 @@ async function createServerApp(httpServer?: http.Server) {
       });
     } catch (err: any) {
       const isUnavailable = err?.code === 'DB_UNAVAILABLE' || err?.statusCode === 503 || err?.name === 'DbConnectionError';
+      const statusCode = isUnavailable ? 503 : 500;
       console.error('[Location Update] Error:', err);
-      res.status(isUnavailable ? 503 : 500).json({
+      res.status(statusCode).json({
         success: false,
-        error: err?.message || 'Error processing location update'
+        error: scrubClientErrorMessage(err, 'Error processing location update', statusCode)
       });
     }
   });
@@ -1147,23 +1168,15 @@ async function createServerApp(httpServer?: http.Server) {
     } catch (err: any) {
       console.error('Gemini API Error:', err);
       res.status(500).json({
-        error: err?.message || 'Error generating content with Gemini API'
+        error: scrubClientErrorMessage(err, 'Error generating content with Gemini API', 500)
       });
     }
-  });
-
-  // Admin Authentication Status
-  app.get('/api/admin/auth-status', (_req, res) => {
-    res.json({
-      configured: true,
-      auth: 'local_erp'
-    });
   });
 
   // Helper to verify authenticated Admin/HR session for direct /api/admin/* endpoints
   const verifyAdminOrHrSession = async (req: express.Request, res: express.Response): Promise<any | null> => {
     const token = extractSessionToken(req);
-    if (!token) {
+    if (!token || isTokenRevoked(token)) {
       res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
       return null;
     }
@@ -1175,7 +1188,7 @@ async function createServerApp(httpServer?: http.Server) {
       else if (val.reason === 'DISABLED') {
         res.status(403).json({ success: false, message: 'Account has been disabled.' });
         return null;
-      } else if (val.reason === 'EXPIRED') {
+      } else if (val.reason === 'EXPIRED' || isOpaqueSessionToken(token)) {
         res.status(401).json({ success: false, message: 'Invalid or expired session.' });
         return null;
       }
@@ -1200,6 +1213,16 @@ async function createServerApp(httpServer?: http.Server) {
     }
     return user;
   };
+
+  // Admin Authentication Status (Authenticated Admin/HR Only)
+  app.get('/api/admin/auth-status', async (req, res) => {
+    const actor = await verifyAdminOrHrSession(req, res);
+    if (!actor) return;
+    res.json({
+      configured: true,
+      auth: 'local_erp'
+    });
+  });
 
   // Create Employee Login Account endpoint (Persisted to MySQL solar_users and solar_employee)
   app.post(['/api/admin/create-employee-account', '/api/admin/create-user'], async (req, res) => {
@@ -1273,7 +1296,7 @@ async function createServerApp(httpServer?: http.Server) {
       console.error('[Create Employee Account Error]:', err?.message || err);
       res.status(400).json({
         success: false,
-        message: err?.message || 'Failed to create user account.'
+        message: scrubClientErrorMessage(err, 'Failed to create user account.', 400)
       });
     }
   });
@@ -1323,7 +1346,7 @@ async function createServerApp(httpServer?: http.Server) {
       const status = typeof err?.statusCode === 'number' ? err.statusCode : 400;
       res.status(status).json({
         success: false,
-        message: err?.message || 'Failed to update employee account.'
+        message: scrubClientErrorMessage(err, 'Failed to update employee account.', status)
       });
     }
   });

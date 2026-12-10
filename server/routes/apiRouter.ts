@@ -2,9 +2,18 @@ import { Router, Request, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { dbManager, getDbConfigFromEnv } from '../mysqlDatabase';
-import { generateToken, verifyToken } from '../services/tokenService';
-import { authService } from '../services/authService';
 import { accountingService } from '../services/accountingService';
+import { authService } from '../services/authService';
+import { generateToken, isOpaqueSessionToken, isTokenRevoked, revokeToken, verifyToken } from '../services/tokenService';
+import {
+  apiRateLimiter,
+  authRateLimiter,
+  filterExpensesForActor,
+  requireGlobalApiAuth,
+  sanitizeEmployeesForActor,
+  sanitizeSettingsForCustomer,
+  scrubClientErrorMessage
+} from '../middleware/security';
 import {
   decryptSecret,
   encryptSecret,
@@ -142,6 +151,10 @@ export async function authenticateSessionMiddleware(req: Request, _res: Response
     if (!token) {
       return next();
     }
+    if (isTokenRevoked(token)) {
+      (req as any).authFailureReason = 'REVOKED';
+      return next();
+    }
 
     await dbManager.ensureConnected().catch(() => false);
     const pool = dbManager.getPool();
@@ -153,7 +166,8 @@ export async function authenticateSessionMiddleware(req: Request, _res: Response
           (req as any).user = val.user;
           return next();
         }
-        if (val.reason === 'DISABLED' || val.reason === 'EXPIRED') {
+        if (val.reason === 'DISABLED' || val.reason === 'EXPIRED' || isOpaqueSessionToken(token)) {
+          (req as any).authFailureReason = val.reason || 'NOT_FOUND';
           return next();
         }
       } catch (sessErr: any) {
@@ -168,6 +182,9 @@ export async function authenticateSessionMiddleware(req: Request, _res: Response
         (req as any).user = u;
         return next();
       }
+      if (u) {
+        (req as any).authFailureReason = 'DISABLED';
+      }
     }
   } catch (err: any) {
     console.warn(`[Auth Middleware][reqId=${(req as any).requestId || 'n/a'}] Verification notice:`, err?.message || err);
@@ -175,8 +192,10 @@ export async function authenticateSessionMiddleware(req: Request, _res: Response
   next();
 }
 
-// Mount session authenticator globally on API router
+// Mount session authenticator, global rate limiter, and deny-by-default auth guard on API router
+apiRouter.use(apiRateLimiter);
 apiRouter.use(authenticateSessionMiddleware);
+apiRouter.use(requireGlobalApiAuth);
 
 export function requireRole(allowedRoles: string[]) {
   return (req: Request, res: Response, next: () => void) => {
@@ -257,8 +276,9 @@ function sendApiError(res: Response, err: any, fallbackMessage: string, extra?: 
   const isUnavailable = err?.code === 'DB_UNAVAILABLE' || err?.statusCode === 503 || err?.name === 'DbConnectionError';
   const statusCode = isUnavailable ? 503 : (typeof err?.statusCode === 'number' ? err.statusCode : 500);
   const requestId = res.getHeader('X-Request-Id') || undefined;
-  const isSqlDetail = statusCode >= 500 && !isUnavailable && /SQLSTATE|ER_|SELECT |INSERT |UPDATE |DELETE |mysql|ECONN|PROTOCOL_/i.test(String(err?.message || ''));
-  const safeMsg = isSqlDetail ? fallbackMessage : (err?.message || fallbackMessage);
+  const safeMsg = isUnavailable
+    ? (err?.message || 'Database service is temporarily unavailable.')
+    : scrubClientErrorMessage(err, fallbackMessage, statusCode);
   res.status(statusCode).json({
     success: false,
     code: err?.code || (isUnavailable ? 'DB_UNAVAILABLE' : 'SERVER_ERROR'),
@@ -548,6 +568,84 @@ apiRouter.post('/sync/push', async (req: Request, res: Response) => {
           }
         }
       }
+    } else if (
+      [
+        'vendors', 'solar_vendors',
+        'purchase_orders', 'solar_purchase_orders',
+        'sales_invoices', 'solar_sales_invoices',
+        'payments', 'solar_payments',
+        'sales_returns', 'solar_sales_returns',
+        'purchase_returns', 'solar_purchase_returns'
+      ].includes(normalizedCollection)
+    ) {
+      const roleUpper = String(user.role || '').trim().toUpperCase();
+      const isDelete = action === 'delete' || Boolean(req.body.isDelete);
+      if (isDelete) {
+        const canDel = ['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT'].includes(roleUpper) ||
+          (['vendors', 'solar_vendors', 'purchase_orders', 'solar_purchase_orders'].includes(normalizedCollection) && roleUpper === 'PROJECT MANAGER');
+        if (!canDel) {
+          return res.status(403).json({
+            success: false,
+            error: 'Forbidden: Insufficient privileges to delete financial or vendor records.'
+          });
+        }
+      } else {
+        const allowedFinOps = ['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT', 'PROJECT MANAGER', 'SALES MANAGER', 'SALES EXECUTIVE'];
+        if (!allowedFinOps.includes(roleUpper)) {
+          return res.status(403).json({
+            success: false,
+            error: 'Forbidden: Insufficient privileges to modify financial, invoice, or procurement records.'
+          });
+        }
+      }
+    } else if (normalizedCollection === 'expenses' || normalizedCollection === 'solar_expenses') {
+      const roleUpper = String(user.role || '').trim().toUpperCase();
+      const isFinancePriv = ['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT', 'HR MANAGER'].includes(roleUpper);
+      if ((action === 'delete' || req.body.isDelete) && !['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT'].includes(roleUpper)) {
+        return res.status(403).json({
+          success: false,
+          error: 'Forbidden: Insufficient privileges to delete expense records.'
+        });
+      }
+      if (!isFinancePriv) {
+        const allExpenses = await dbManager.getExpenses();
+        const enforceSelfExpense = (entry: any) => {
+          if (!entry || typeof entry !== 'object') return entry;
+          if (entry.id) {
+            const existingExp = allExpenses.find((e: any) => String(e.id || '') === String(entry.id));
+            if (existingExp && filterExpensesForActor([existingExp], user).length === 0) {
+              const err: any = new Error('Forbidden: You can only modify your own expense records.');
+              err.statusCode = 403;
+              throw err;
+            }
+            if (existingExp && String(existingExp.status || '').toUpperCase() === 'PAID') {
+              const err: any = new Error('Forbidden: Disbursed expense records cannot be modified.');
+              err.statusCode = 403;
+              throw err;
+            }
+          }
+          return {
+            ...entry,
+            employeeId: user.employeeId || user.id,
+            employeeName: user.name || user.email || '',
+            submittedBy: user.name || user.email || ''
+          };
+        };
+        if (effectiveItem) effectiveItem = enforceSelfExpense(effectiveItem);
+        if (items && Array.isArray(items)) {
+          items.forEach((it, idx) => { items[idx] = enforceSelfExpense(it); });
+        }
+      }
+    } else if (normalizedCollection === 'leads' || normalizedCollection === 'solar_leads') {
+      const canLeadWrite = (action === 'delete' || req.body.isDelete)
+        ? await dbManager.hasAclPermission(user.role, 'crm.leads.delete', ['Admin', 'Super Admin', 'Sales Manager'])
+        : await dbManager.hasAclPermission(user.role, ['crm.leads.manage', 'crm.leads.view'], ['Admin', 'Super Admin', 'Sales Manager', 'Sales Executive', 'Project Manager', 'Site Survey Engineer']);
+      if (!canLeadWrite) {
+        return res.status(403).json({
+          success: false,
+          error: 'Forbidden: Insufficient CRM lead privileges.'
+        });
+      }
     }
 
     // For singleton stores like settings and acl_config, allow passing either directly or via items
@@ -619,8 +717,8 @@ apiRouter.post('/sync/push', async (req: Request, res: Response) => {
 
     res.status(400).json({ success: false, message: 'Invalid sync payload. Expected "item" or "items" array.' });
   } catch (err: any) {
-    // Safe diagnostics logging without sensitive user or auth credentials
-    const safeDiagnostics = {
+    // Log detailed diagnostics server-side only; never expose SQL/table/stack diagnostics in HTTP responses
+    console.error(`[MySQL Write Error] Write failure in collection "${collection}":`, {
       collection: collection || 'unknown',
       action: action || 'save',
       recordId: effectiveItem?.id || (Array.isArray(items) ? `batch_${items.length}` : undefined),
@@ -628,20 +726,19 @@ apiRouter.post('/sync/push', async (req: Request, res: Response) => {
       sqlState: err?.sqlState,
       sqlCode: err?.code,
       timestamp: new Date().toISOString()
-    };
-    console.error(`[MySQL Write Error] Write failure in collection "${collection}":`, safeDiagnostics);
+    });
     const isUnavailable = err?.code === 'DB_UNAVAILABLE' || err?.statusCode === 503;
     const statusCode =
       typeof err?.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 600
         ? err.statusCode
         : (isUnavailable ? 503 : 500);
+    const safeMsg = scrubClientErrorMessage(err, 'Unable to save record to database. Please try again.', statusCode);
     res.status(statusCode).json({
       success: false,
       code: err?.code || (statusCode === 400 ? 'VALIDATION_ERROR' : isUnavailable ? 'DB_UNAVAILABLE' : 'SERVER_ERROR'),
       ...(err?.field ? { field: err.field } : {}),
-      error: err?.message || 'Sync error',
-      message: err?.message || 'Sync error',
-      diagnostics: safeDiagnostics
+      error: safeMsg,
+      message: safeMsg
     });
   }
 });
@@ -660,7 +757,7 @@ apiRouter.get(['/auth/registration-status', '/auth/registration-status/'], async
 });
 
 
-apiRouter.post(['/auth/register', '/auth/register/'], async (req: Request, res: Response) => {
+apiRouter.post(['/auth/register', '/auth/register/'], authRateLimiter, async (req: Request, res: Response) => {
   try {
     const { name, email, password, confirmPassword, phone, department, designation } = req.body || {};
 
@@ -743,7 +840,7 @@ apiRouter.post(['/auth/register', '/auth/register/'], async (req: Request, res: 
   }
 });
 
-apiRouter.post(['/auth/login', '/auth/login/'], async (req: Request, res: Response) => {
+apiRouter.post(['/auth/login', '/auth/login/'], authRateLimiter, async (req: Request, res: Response) => {
   try {
     const { email, password } = req.body || {};
     if (!email || !password) {
@@ -841,8 +938,8 @@ apiRouter.get(['/auth/me', '/auth/me/', '/auth/verify', '/auth/verify/'], async 
   try {
     const token = extractSessionToken(req);
 
-    if (!token) {
-      res.status(401).json({ success: false, code: 'AUTH_REQUIRED', requestId, message: 'Authentication required. No session token provided.' });
+    if (!token || isTokenRevoked(token)) {
+      res.status(401).json({ success: false, code: 'AUTH_REQUIRED', requestId, message: 'Authentication required. No active session token provided.' });
       return;
     }
 
@@ -866,13 +963,13 @@ apiRouter.get(['/auth/me', '/auth/me/', '/auth/verify', '/auth/verify/'], async 
         res.status(403).json({ success: false, message: sessVerification.error || 'Account has been disabled. Please contact system administrator.' });
         return;
       }
-      if (sessVerification.reason === 'EXPIRED') {
+      if (sessVerification.reason === 'EXPIRED' || isOpaqueSessionToken(token)) {
         res.status(401).json({ success: false, message: sessVerification.error || 'Session expired or invalid.' });
         return;
       }
     }
 
-    // 2. Fallback verification via HMAC token
+    // 2. Fallback verification via HMAC token (only when non-revoked JWT and not rejected by MySQL session store)
     const verification = verifyToken(token);
     if (!verification.valid || !verification.payload) {
       res.status(401).json({ success: false, message: verification.error || 'Session expired or invalid.' });
@@ -897,11 +994,13 @@ apiRouter.get(['/auth/me', '/auth/me/', '/auth/verify', '/auth/verify/'], async 
     });
   } catch (err: any) {
     const isUnavailable = err?.code === 'DB_UNAVAILABLE' || err?.statusCode === 503;
-    res.status(isUnavailable ? 503 : 500).json({
+    const statusCode = isUnavailable ? 503 : 500;
+    const safeMsg = scrubClientErrorMessage(err, 'Session verification failed', statusCode);
+    res.status(statusCode).json({
       success: false,
       code: err?.code,
-      message: err?.message || 'Session verification failed',
-      error: err?.message || 'Session verification failed'
+      message: safeMsg,
+      error: safeMsg
     });
   }
 });
@@ -909,6 +1008,9 @@ apiRouter.get(['/auth/me', '/auth/me/', '/auth/verify', '/auth/verify/'], async 
 // Explicit Logout Endpoint (/api/auth/logout)
 apiRouter.post(['/auth/logout', '/auth/logout/'], async (req: Request, res: Response) => {
   const token = extractSessionToken(req);
+  if (token) {
+    revokeToken(token);
+  }
   const pool = dbManager.getPool();
   if (token && pool) {
     await authService.destroySession(pool, token).catch(() => {});
@@ -921,7 +1023,7 @@ apiRouter.post(['/auth/logout', '/auth/logout/'], async (req: Request, res: Resp
 });
 
 // Password Change Endpoint (/api/auth/change-password)
-apiRouter.post(['/auth/change-password', '/auth/change-password/'], async (req: Request, res: Response) => {
+apiRouter.post(['/auth/change-password', '/auth/change-password/'], authRateLimiter, async (req: Request, res: Response) => {
   try {
     const actor = (req as any).user;
     if (!actor) {
@@ -1043,6 +1145,13 @@ async function requireCustomerReadAccess(req: Request, res: Response): Promise<a
   }
   if (isCustomerUser(actor)) {
     res.status(403).json({ success: false, message: 'Access denied: Insufficient privileges.' });
+    return null;
+  }
+  const canView =
+    (await dbManager.hasCustomerPermission(actor.role, 'crm.customers.view')) ||
+    (await dbManager.hasCustomerCreateFromFinancePermission(actor.role));
+  if (!canView) {
+    res.status(403).json({ success: false, message: 'Access denied: Insufficient privileges to view customer directory.' });
     return null;
   }
   return actor;
@@ -1277,6 +1386,15 @@ apiRouter.get('/leads', async (req: Request, res: Response) => {
       res.status(403).json({ success: false, message: 'Access denied: Insufficient privileges.' });
       return;
     }
+    const allowed = await dbManager.hasAclPermission(
+      actor.role,
+      ['crm.leads.view', 'crm.leads.manage'],
+      ['Admin', 'Super Admin', 'Project Manager', 'Sales Manager', 'Sales Executive', 'Accountant', 'Site Survey Engineer']
+    );
+    if (!allowed) {
+      res.status(403).json({ success: false, message: 'Access denied: You do not have permission to view leads.' });
+      return;
+    }
     const leads = await dbManager.getLeads();
     res.json({ success: true, count: leads.length, data: leads });
   } catch (err: any) {
@@ -1293,6 +1411,15 @@ apiRouter.post('/leads', async (req: Request, res: Response) => {
     }
     if (isCustomerUser(actor)) {
       res.status(403).json({ success: false, message: 'Access denied: Insufficient privileges.' });
+      return;
+    }
+    const allowed = await dbManager.hasAclPermission(
+      actor.role,
+      ['crm.leads.manage', 'crm.leads.view'],
+      ['Admin', 'Super Admin', 'Sales Manager', 'Sales Executive', 'Project Manager', 'Site Survey Engineer']
+    );
+    if (!allowed) {
+      res.status(403).json({ success: false, message: 'Access denied: You do not have permission to create leads.' });
       return;
     }
     const payload = req.body || {};
@@ -1332,6 +1459,15 @@ apiRouter.post(['/leads/import', '/leads/import/'], async (req: Request, res: Re
       res.status(403).json({ success: false, message: 'Access denied: Insufficient privileges.' });
       return;
     }
+    const allowed = await dbManager.hasAclPermission(
+      actor.role,
+      ['crm.leads.manage'],
+      ['Admin', 'Super Admin', 'Sales Manager', 'Sales Executive']
+    );
+    if (!allowed) {
+      res.status(403).json({ success: false, message: 'Access denied: You do not have permission to import leads.' });
+      return;
+    }
     const { leads, rows } = req.body || {};
     const list = Array.isArray(leads) ? leads : (Array.isArray(rows) ? rows : (Array.isArray(req.body) ? req.body : []));
     if (!list || list.length === 0) {
@@ -1355,6 +1491,15 @@ apiRouter.put('/leads/:id', async (req: Request, res: Response) => {
     }
     if (isCustomerUser(actor)) {
       res.status(403).json({ success: false, message: 'Access denied: Insufficient privileges.' });
+      return;
+    }
+    const allowed = await dbManager.hasAclPermission(
+      actor.role,
+      ['crm.leads.manage', 'crm.leads.view'],
+      ['Admin', 'Super Admin', 'Sales Manager', 'Sales Executive', 'Project Manager', 'Site Survey Engineer']
+    );
+    if (!allowed) {
+      res.status(403).json({ success: false, message: 'Access denied: You do not have permission to update leads.' });
       return;
     }
     const { id } = req.params;
@@ -1394,6 +1539,15 @@ apiRouter.delete('/leads/:id', async (req: Request, res: Response) => {
     }
     if (isCustomerUser(actor)) {
       res.status(403).json({ success: false, message: 'Access denied: Insufficient privileges.' });
+      return;
+    }
+    const allowed = await dbManager.hasAclPermission(
+      actor.role,
+      'crm.leads.delete',
+      ['Admin', 'Super Admin', 'Sales Manager']
+    );
+    if (!allowed) {
+      res.status(403).json({ success: false, message: 'Access denied: You do not have permission to delete leads.' });
       return;
     }
     const { id } = req.params;
@@ -1961,7 +2115,8 @@ apiRouter.get(['/employees', '/employee'], async (req: Request, res: Response) =
       });
     }
 
-    const items = await dbManager.getEmployees();
+    const rawItems = await dbManager.getEmployees();
+    const items = sanitizeEmployeesForActor(rawItems, user);
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
@@ -2152,30 +2307,21 @@ apiRouter.post('/employees/:id/photo/upload', requireRole(['Admin', 'Super Admin
       return res.status(400).json({ success: false, error: 'Photo data (base64) is required.', message: 'Photo data (base64) is required.' });
     }
 
+    const decodedPhoto = validateAndDecodeUploadNode(fileName || 'profile.jpg', photoData, 'image');
+    if (decodedPhoto.buffer.length > 5 * 1024 * 1024) {
+      return res.status(400).json({ success: false, error: 'Profile photo exceeds 5 MB limit.', message: 'Profile photo exceeds 5 MB limit.' });
+    }
+
     const safeEmpId = path.basename(id).replace(/[^a-zA-Z0-9_-]/g, '_');
-    const ext = fileName ? path.extname(fileName).toLowerCase() : '.jpg';
-    const allowedExts = ['.jpg', '.jpeg', '.png', '.webp'];
-    const chosenExt = allowedExts.includes(ext) ? ext : '.jpg';
-    const photoId = `photo-${Date.now()}`;
-    const diskFileName = `${photoId}${chosenExt}`;
+    const diskFileName = `photo-${Date.now()}.${decodedPhoto.ext}`;
 
     const empProfileDir = path.join(process.cwd(), 'uploads', 'employees', safeEmpId, 'profile');
     if (!fs.existsSync(empProfileDir)) {
       fs.mkdirSync(empProfileDir, { recursive: true });
     }
 
-    const base64Data = photoData.includes(',') ? photoData.split(',')[1] : photoData;
-    const fileBuffer = Buffer.from(base64Data, 'base64');
-
-    if (fileBuffer.length === 0) {
-      return res.status(400).json({ success: false, error: 'Invalid or empty image payload.', message: 'Invalid or empty image payload.' });
-    }
-    if (fileBuffer.length > 5 * 1024 * 1024) {
-      return res.status(400).json({ success: false, error: 'Profile photo exceeds 5 MB limit.', message: 'Profile photo exceeds 5 MB limit.' });
-    }
-
     const filePath = path.join(empProfileDir, diskFileName);
-    fs.writeFileSync(filePath, fileBuffer);
+    fs.writeFileSync(filePath, decodedPhoto.buffer);
 
     const fileUrl = `/uploads/employees/${safeEmpId}/profile/${diskFileName}`;
 
@@ -3116,15 +3262,8 @@ apiRouter.put('/vendors/:id', async (req: Request, res: Response) => {
   }
 });
 
-apiRouter.delete('/vendors/:id', async (req: Request, res: Response) => {
+apiRouter.delete('/vendors/:id', requireRole(['Admin', 'Super Admin', 'Accountant', 'Project Manager']), async (req: Request, res: Response) => {
   try {
-    const user = (req as any).user;
-    if (!user) {
-      return res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
-    }
-    if (isCustomerUser(user)) {
-      return res.status(403).json({ success: false, message: 'Forbidden: Insufficient permissions to delete vendors.' });
-    }
     await dbManager.deleteVendor(req.params.id);
     res.json({ success: true, message: 'Vendor deleted from MySQL.' });
   } catch (err: any) {
@@ -3333,11 +3472,8 @@ apiRouter.post('/purchase-orders/:id/payments', async (req: Request, res: Respon
   }
 });
 
-apiRouter.delete('/purchase-orders/:id', async (req: Request, res: Response) => {
+apiRouter.delete('/purchase-orders/:id', requireRole(['Admin', 'Super Admin', 'Accountant', 'Project Manager']), async (req: Request, res: Response) => {
   try {
-    const actor = (req as any).user;
-    if (!actor) return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
-    if (isCustomerUser(actor)) return res.status(403).json({ success: false, error: 'Forbidden: Customers cannot delete purchase orders.' });
     await dbManager.deletePurchaseOrder(req.params.id);
     res.json({ success: true, message: 'Purchase order deleted from MySQL.' });
   } catch (err: any) {
@@ -3532,15 +3668,8 @@ apiRouter.post('/sales-invoices/:id/payments', async (req: Request, res: Respons
   }
 });
 
-apiRouter.delete('/sales-invoices/:id', async (req: Request, res: Response) => {
+apiRouter.delete('/sales-invoices/:id', requireRole(['Admin', 'Super Admin', 'Accountant']), async (req: Request, res: Response) => {
   try {
-    const actor = (req as any).user;
-    if (!actor) {
-      return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
-    }
-    if (isCustomerUser(actor)) {
-      return res.status(403).json({ success: false, error: 'Forbidden: Customers have read-only access to sales invoices.' });
-    }
     await dbManager.deleteSalesInvoice(req.params.id);
     res.json({ success: true, message: 'Sales invoice deleted from MySQL.' });
   } catch (err: any) {
@@ -3951,11 +4080,20 @@ apiRouter.get('/payments', async (req: Request, res: Response) => {
   try {
     const actor = (req as any).user;
     if (!actor) return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
-    let items = await dbManager.getPayments();
     if (isCustomerUser(actor)) {
       const scope = await getCustomerScopeContextNode(actor);
-      items = items.filter((p: any) => recordMatchesCustomerScopeNode(p, scope));
+      const items = (await dbManager.getPayments()).filter((p: any) => recordMatchesCustomerScopeNode(p, scope));
+      return res.json({ success: true, count: items.length, data: items });
     }
+    const canViewPayments = await dbManager.hasAclPermission(
+      actor.role,
+      ['finance.view', 'finance.receipts', 'finance.reports', 'reports.customer_ledger'],
+      ['Admin', 'Super Admin', 'Accountant', 'Project Manager', 'Sales Manager']
+    );
+    if (!canViewPayments) {
+      return res.status(403).json({ success: false, error: 'Access denied: Finance viewing privileges required.' });
+    }
+    const items = await dbManager.getPayments();
     res.json({ success: true, count: items.length, data: items });
   } catch (err: any) {
     sendApiError(res, err, 'Failed to fetch payments');
@@ -3967,6 +4105,14 @@ apiRouter.post('/payments', async (req: Request, res: Response) => {
     const actor = (req as any).user;
     if (!actor) return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
     if (isCustomerUser(actor)) return res.status(403).json({ success: false, error: 'Forbidden: Customers cannot record payments.' });
+    const canCreateReceipt = await dbManager.hasAclPermission(
+      actor.role,
+      ['finance.receipts'],
+      ['Admin', 'Super Admin', 'Accountant', 'Project Manager']
+    );
+    if (!canCreateReceipt) {
+      return res.status(403).json({ success: false, error: 'Access denied: Receipt recording privileges required.' });
+    }
     const pay = { ...req.body, id: req.body.id || `pay-${Date.now()}` };
     const saved = await dbManager.savePayment(pay);
     res.status(201).json({ success: true, data: saved });
@@ -4011,7 +4157,8 @@ apiRouter.get('/expenses', async (req: Request, res: Response) => {
     const actor = (req as any).user;
     if (!actor) return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
     if (isCustomerUser(actor)) return res.status(403).json({ success: false, error: 'Forbidden: Customer accounts cannot access internal expenses.' });
-    const items = await dbManager.getExpenses();
+    const rawItems = await dbManager.getExpenses();
+    const items = filterExpensesForActor(rawItems, actor);
     res.json({ success: true, count: items.length, data: items });
   } catch (err: any) {
     sendApiError(res, err, 'Failed to fetch expenses');
@@ -4023,7 +4170,19 @@ apiRouter.post('/expenses', async (req: Request, res: Response) => {
     const actor = (req as any).user;
     if (!actor) return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
     if (isCustomerUser(actor)) return res.status(403).json({ success: false, error: 'Forbidden: Customer accounts cannot submit internal expenses.' });
-    const ex = { ...req.body, id: req.body.id || `exp-${Date.now()}` };
+    const roleUpper = String(actor.role || '').trim().toUpperCase();
+    const isFinancePriv = ['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT', 'HR MANAGER'].includes(roleUpper);
+    const ex = {
+      ...req.body,
+      id: req.body?.id || `exp-${Date.now()}`,
+      ...(isFinancePriv
+        ? {}
+        : {
+            employeeId: actor.employeeId || actor.id,
+            employeeName: actor.name || actor.email || '',
+            submittedBy: actor.name || actor.email || ''
+          })
+    };
     const saved = await dbManager.saveExpense(ex);
     res.status(201).json({ success: true, data: saved });
   } catch (err: any) {
@@ -4036,6 +4195,18 @@ apiRouter.put('/expenses/:id', async (req: Request, res: Response) => {
     const actor = (req as any).user;
     if (!actor) return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
     if (isCustomerUser(actor)) return res.status(403).json({ success: false, error: 'Forbidden: Customer accounts cannot update internal expenses.' });
+    const roleUpper = String(actor.role || '').trim().toUpperCase();
+    const isFinancePriv = ['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT', 'HR MANAGER'].includes(roleUpper);
+    if (!isFinancePriv) {
+      const allExpenses = await dbManager.getExpenses();
+      const target = allExpenses.find((e: any) => String(e.id || '') === String(req.params.id));
+      if (target && filterExpensesForActor([target], actor).length === 0) {
+        return res.status(403).json({ success: false, error: 'Forbidden: You can only edit your own expense claims.' });
+      }
+      if (target && String(target.status || '').toUpperCase() === 'PAID') {
+        return res.status(403).json({ success: false, error: 'Forbidden: Disbursed expenses cannot be modified.' });
+      }
+    }
     const ex = { ...(req.body || {}), id: req.params.id };
     const saved = await dbManager.saveExpense(ex);
     res.json({ success: true, data: saved });
@@ -4097,12 +4268,8 @@ apiRouter.get('/service-tickets', async (req: Request, res: Response) => {
     }
     let items = await dbManager.getServiceTickets();
     if (isCustomerUser(user)) {
-      const custId = String(user.customerId || user.linkedEntityId || '').trim();
-      const userName = String(user.name || '').trim().toLowerCase();
-      items = items.filter((t: any) =>
-        (custId && t.customerId === custId) ||
-        (userName && String(t.customerName || '').trim().toLowerCase() === userName)
-      );
+      const scope = await getCustomerScopeContextNode(user);
+      items = items.filter((t: any) => recordMatchesCustomerScopeNode(t, scope));
     }
     res.json({ success: true, count: items.length, data: items });
   } catch (err: any) {
@@ -4121,12 +4288,8 @@ apiRouter.get(['/service-tickets/:id/details', '/service-tickets/:id'], async (r
       return res.status(404).json({ success: false, message: 'Service ticket not found.' });
     }
     if (isCustomerUser(user)) {
-      const custId = String(user.customerId || user.linkedEntityId || '').trim();
-      const userName = String(user.name || '').trim().toLowerCase();
-      const ownsTicket =
-        (custId && details.customerId === custId) ||
-        (userName && String(details.customerName || '').trim().toLowerCase() === userName);
-      if (!ownsTicket) {
+      const scope = await getCustomerScopeContextNode(user);
+      if (!recordMatchesCustomerScopeNode(details, scope)) {
         return res.status(403).json({ success: false, message: 'Access denied: You can only view your own service tickets.' });
       }
     }
@@ -4159,9 +4322,10 @@ apiRouter.post('/service-tickets', async (req: Request, res: Response) => {
         assignedTechnicianName: '',
         assignedToName: 'Unassigned'
       };
-      if (isCustomerUser(user) && (user.customerId || user.linkedEntityId)) {
-        tk.customerId = user.customerId || user.linkedEntityId;
-        tk.customerName = tk.customerName || user.name || 'Customer';
+      if (isCustomerUser(user)) {
+        const custId = user.customerId || user.linkedEntityId;
+        if (custId) tk.customerId = custId;
+        tk.customerName = user.name || 'Customer';
       }
     } else if (tk.assignedTechnicianId) {
       const eligible = await dbManager.getEligibleServiceTechnicians();
@@ -4411,7 +4575,7 @@ apiRouter.get('/settings', async (req: Request, res: Response) => {
     const actor = (req as any).user;
     if (!actor) return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
     const s = await dbManager.getSettings();
-    res.json({ success: true, data: s });
+    res.json({ success: true, data: isCustomerUser(actor) ? sanitizeSettingsForCustomer(s) : s });
   } catch (err: any) {
     sendApiError(res, err, 'Failed to fetch settings');
   }
@@ -4651,6 +4815,9 @@ apiRouter.get('/acl/config', async (req: Request, res: Response) => {
   try {
     const actor = (req as any).user;
     if (!actor) return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
+    if (isCustomerUser(actor)) {
+      return res.status(403).json({ success: false, error: 'Forbidden: Customer accounts cannot access internal role permissions.' });
+    }
     const cfg = await dbManager.getAclConfig();
     res.json({ success: true, data: cfg });
   } catch (err: any) {

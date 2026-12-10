@@ -60,8 +60,72 @@ export function generateToken(user: { id: string; email: string; role: string; n
   return `${encodedHeader}.${encodedPayload}.${signature}`;
 }
 
+const revokedTokenExpiries = new Map<string, number>();
+
+function hashTokenForRevocation(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function pruneRevokedTokens(nowMs = Date.now()): void {
+  if (revokedTokenExpiries.size === 0) return;
+  for (const [digest, expMs] of revokedTokenExpiries.entries()) {
+    if (expMs <= nowMs) {
+      revokedTokenExpiries.delete(digest);
+    }
+  }
+  if (revokedTokenExpiries.size > 10000) {
+    const excess = revokedTokenExpiries.size - 8000;
+    let removed = 0;
+    for (const k of revokedTokenExpiries.keys()) {
+      revokedTokenExpiries.delete(k);
+      removed++;
+      if (removed >= excess) break;
+    }
+  }
+}
+
+export function isOpaqueSessionToken(token: string): boolean {
+  if (!token || typeof token !== 'string') return false;
+  const cleanToken = token.startsWith('Bearer ') ? token.slice(7).trim() : token.trim();
+  return cleanToken.split('.').length !== 3;
+}
+
+export function revokeToken(token: string): void {
+  if (!token || typeof token !== 'string') return;
+  const cleanToken = token.startsWith('Bearer ') ? token.slice(7).trim() : token.trim();
+  if (!cleanToken) return;
+  pruneRevokedTokens();
+  let expMs = Date.now() + TOKEN_EXPIRY_SECONDS * 1000;
+  const parts = cleanToken.split('.');
+  if (parts.length === 3) {
+    try {
+      const payload: AuthTokenPayload = JSON.parse(base64UrlDecode(parts[1]));
+      if (payload.exp && Number.isFinite(payload.exp)) {
+        expMs = Math.max(Date.now() + 60_000, payload.exp * 1000);
+      }
+    } catch {
+      // Keep default TTL if payload is unreadable
+    }
+  }
+  revokedTokenExpiries.set(hashTokenForRevocation(cleanToken), expMs);
+}
+
+export function isTokenRevoked(token: string): boolean {
+  if (!token || typeof token !== 'string') return false;
+  const cleanToken = token.startsWith('Bearer ') ? token.slice(7).trim() : token.trim();
+  if (!cleanToken) return false;
+  const digest = hashTokenForRevocation(cleanToken);
+  const expMs = revokedTokenExpiries.get(digest);
+  if (!expMs) return false;
+  if (expMs <= Date.now()) {
+    revokedTokenExpiries.delete(digest);
+    return false;
+  }
+  return true;
+}
+
 /**
- * Verify token signature, expiration and payload integrity
+ * Verify token signature, expiration, revocation and payload integrity
  */
 export function verifyToken(token: string): { valid: boolean; payload?: AuthTokenPayload; error?: string } {
   if (!token || typeof token !== 'string') {
@@ -70,6 +134,10 @@ export function verifyToken(token: string): { valid: boolean; payload?: AuthToke
 
   // Strip Bearer prefix if present
   const cleanToken = token.startsWith('Bearer ') ? token.slice(7).trim() : token.trim();
+  if (isTokenRevoked(cleanToken)) {
+    return { valid: false, error: 'Session has been logged out or revoked' };
+  }
+
   const parts = cleanToken.split('.');
 
   if (parts.length !== 3) {
@@ -85,7 +153,9 @@ export function verifyToken(token: string): { valid: boolean; payload?: AuthToke
     .replace(/\+/g, '-')
     .replace(/\//g, '_');
 
-  if (signature !== expectedSignature) {
+  const sigBuf = Buffer.from(signature);
+  const expectedBuf = Buffer.from(expectedSignature);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
     return { valid: false, error: 'Invalid token signature' };
   }
 
