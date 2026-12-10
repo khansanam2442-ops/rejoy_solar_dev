@@ -334,7 +334,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       let data: any = {};
       try {
-        data = await res.json();
+        const rawText = await res.text();
+        data = rawText && rawText.trim() ? JSON.parse(rawText) : {};
       } catch {
         throw new Error(
           res.status === 404
@@ -344,7 +345,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       if (!res.ok || !data.success || !data.user) {
-        throw new Error(data.message || `Registration failed (HTTP ${res.status}).`);
+        throw new Error(data.message || data.error || `Registration failed (HTTP ${res.status}).`);
       }
 
       const u = data.user;

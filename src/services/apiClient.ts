@@ -175,10 +175,27 @@ class ApiClient {
     return `${this.baseUrl}/db/dump.sql`;
   }
 
+  private async parseAuthJsonSafe(res: Response): Promise<{ okJson: boolean; data: any }> {
+    try {
+      const text = await res.text();
+      if (!text || !text.trim()) {
+        return { okJson: false, data: {} };
+      }
+      const parsed = JSON.parse(text);
+      return { okJson: parsed !== null && typeof parsed === 'object', data: parsed || {} };
+    } catch {
+      return { okJson: false, data: {} };
+    }
+  }
+
   async getRegistrationStatus(): Promise<{ success: boolean; allowPublicRegistration: boolean; adminCount: number }> {
     try {
       const res = await this.request(`${this.baseUrl}/auth/registration-status`);
-      return await res.json();
+      const { okJson, data } = await this.parseAuthJsonSafe(res);
+      if (!okJson) {
+        return { success: false, allowPublicRegistration: false, adminCount: 0 };
+      }
+      return data;
     } catch {
       return { success: false, allowPublicRegistration: false, adminCount: 0 };
     }
@@ -205,10 +222,8 @@ class ApiClient {
       headers,
       body: JSON.stringify(data)
     });
-    let json: any = {};
-    try {
-      json = await res.json();
-    } catch {
+    const { okJson, data: json } = await this.parseAuthJsonSafe(res);
+    if (!okJson) {
       throw new Error(`Server returned HTTP ${res.status} (${res.statusText || 'Non-JSON response'}). Please ensure the API backend is running.`);
     }
     if (!res.ok || !json.success) {
@@ -345,10 +360,8 @@ class ApiClient {
           });
         } catch {}
       }
-      let data: any = {};
-      try {
-        data = await res.json();
-      } catch {
+      const { okJson, data } = await this.parseAuthJsonSafe(res);
+      if (!okJson) {
         const msg =
           res.status === 404
             ? `Authentication API endpoint not found (HTTP 404). Please verify backend routing for ${this.baseUrl}/auth/login.`
@@ -401,10 +414,8 @@ class ApiClient {
         } catch {}
       }
       const respReqId = res.headers.get('X-Request-Id') || requestId;
-      let data: any = {};
-      try {
-        data = await res.json();
-      } catch {
+      const { okJson, data } = await this.parseAuthJsonSafe(res);
+      if (!okJson) {
         return { success: false, status: res.status, requestId: respReqId, message: `HTTP ${res.status}: Non-JSON response` };
       }
 
@@ -414,7 +425,7 @@ class ApiClient {
         }
         return { success: true, user: data.user, token: data.token || t || '', status: res.status, requestId: data.requestId || respReqId };
       }
-      return { success: false, status: res.status, requestId: data.requestId || respReqId, message: data.message || `HTTP ${res.status}` };
+      return { success: false, status: res.status, requestId: data.requestId || respReqId, message: data.message || data.error || `HTTP ${res.status}` };
     } catch (e: any) {
       return { success: false, status: 0, requestId, message: e.message || 'Session verification network error' };
     }
@@ -431,7 +442,8 @@ class ApiClient {
         headers,
         credentials: 'include'
       });
-      return await res.json();
+      const { okJson, data } = await this.parseAuthJsonSafe(res);
+      return okJson ? data : { success: res.ok };
     } catch {
       return { success: true };
     }

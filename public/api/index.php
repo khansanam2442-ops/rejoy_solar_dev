@@ -77,7 +77,81 @@ $requestId = !empty($incomingReqId)
     ? substr($incomingReqId, 0, 64)
     : ('req_' . base_convert((string)(int)(microtime(true) * 1000), 10, 36) . '_' . bin2hex(random_bytes(4)));
 
+function emitFatalSafeJsonErrorPhp($statusCode, $code, $message, $requestId = '', $extra = []) {
+    while (ob_get_level() > 0) {
+        @ob_end_clean();
+    }
+    if (!headers_sent()) {
+        if (function_exists('header_remove')) {
+            @header_remove('Content-Encoding');
+            @header_remove('Content-Length');
+        }
+        header('Content-Type: application/json; charset=UTF-8');
+        header('Cache-Control: no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0');
+        http_response_code($statusCode);
+    }
+    $payload = array_merge([
+        'success' => false,
+        'code' => $code,
+        'error' => $message,
+        'message' => $message
+    ], $extra);
+    if ($requestId !== '') {
+        $payload['requestId'] = $requestId;
+    }
+    echo json_encode($payload);
+    exit;
+}
+
+function isDbConnectionThrowablePhp($e) {
+    if (!$e) return false;
+    $msg = ($e instanceof Throwable || $e instanceof Exception) ? (string)$e->getMessage() : (string)$e;
+    return (bool)preg_match('/SQLSTATE\[HY000\]\s*\[?(?:2002|2003|2006|2013)|MySQL server has gone away|Connection refused|Connection timed out|Can\'t connect to MySQL|No such file or directory|Access denied for user/i', $msg);
+}
+
+set_error_handler(function ($severity, $message, $file, $line) use ($requestId) {
+    if (!(error_reporting() & $severity)) {
+        return false;
+    }
+    error_log("[RejoyAPI][reqId={$requestId}] PHP Notice/Warning ({$severity}): {$message} in {$file}:{$line}");
+    return true;
+});
+
 register_shutdown_function(function () use ($reqStartedAt, $requestId, $rawReqPathEarly) {
+    $lastErr = error_get_last();
+    $fatalTypes = [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR, E_RECOVERABLE_ERROR];
+    if (is_array($lastErr) && in_array($lastErr['type'] ?? 0, $fatalTypes, true)) {
+        error_log(sprintf(
+            '[RejoyAPI][reqId=%s] FATAL PHP ERROR (%d) on %s: %s in %s:%d',
+            $requestId,
+            intval($lastErr['type'] ?? 0),
+            $rawReqPathEarly,
+            (string)($lastErr['message'] ?? 'Unknown fatal error'),
+            (string)($lastErr['file'] ?? 'unknown'),
+            intval($lastErr['line'] ?? 0)
+        ));
+        while (ob_get_level() > 0) {
+            @ob_end_clean();
+        }
+        if (!headers_sent()) {
+            if (function_exists('header_remove')) {
+                @header_remove('Content-Encoding');
+                @header_remove('Content-Length');
+            }
+            header('Content-Type: application/json; charset=UTF-8');
+            header('Cache-Control: no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0');
+            http_response_code(500);
+        }
+        echo json_encode([
+            'success' => false,
+            'code' => 'SERVER_ERROR',
+            'requestId' => $requestId,
+            'error' => 'Internal server error while processing API request. Please try again.',
+            'message' => 'Internal server error while processing API request. Please try again.'
+        ]);
+        return;
+    }
+
     $elapsedMs = (microtime(true) - $reqStartedAt) * 1000;
     if ($elapsedMs > 500) {
         $m = $_SERVER['REQUEST_METHOD'] ?? 'GET';
@@ -207,18 +281,18 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'OPTIONS') {
     exit;
 }
 
-// 4. Global Exception Handler (Guarantees strict JSON, never HTML 500, never leaks SQL details)
+// 4. Global Exception Handler (Guarantees strict JSON, clears dirty buffers, never HTML 500, never leaks SQL details)
 set_exception_handler(function ($e) use ($requestId) {
+    $isDbDown = isDbConnectionThrowablePhp($e);
     error_log("[RejoyAPI][reqId={$requestId}] Unhandled Exception: " . $e->getMessage() . ' in ' . $e->getFile() . ':' . $e->getLine());
-    http_response_code(500);
-    echo json_encode([
-        'success' => false,
-        'code' => 'SERVER_ERROR',
-        'requestId' => $requestId,
-        'error' => 'Internal server error while processing API request. Please try again.',
-        'message' => 'Internal server error while processing API request. Please try again.'
-    ]);
-    exit;
+    emitFatalSafeJsonErrorPhp(
+        $isDbDown ? 503 : 500,
+        $isDbDown ? 'DB_UNAVAILABLE' : 'SERVER_ERROR',
+        $isDbDown
+            ? 'Database connection temporarily unavailable. Please retry shortly.'
+            : 'Internal server error while processing API request. Please try again.',
+        $requestId
+    );
 });
 
 // 5. Database Connection with Fail-Closed Environment Validation and Strict Timeout
@@ -306,6 +380,8 @@ function ensureRequiredTables($pdo, $force = false) {
     if (!$force && file_exists($stampPath)) {
         try {
             $pdo->query("SELECT 1 FROM `solar_users` LIMIT 1");
+            $pdo->query("SELECT 1 FROM `solar_auth_credentials` LIMIT 1");
+            $pdo->query("SELECT 1 FROM `solar_auth_sessions` LIMIT 1");
             $pdo->query("SELECT `vendor_id`, `creditor_id`, `creditor_name`, `tds_percentage`, `tds_amount`, `net_payable`, `is_employee_claim`, `approval_journal_entry_id`, `settlement_method` FROM `solar_expenses` LIMIT 1");
             $pdo->query("SELECT `allowances_amount`, `tds_amount`, `expense_reimbursement_total`, `bank_account_id`, `journal_entry_id` FROM `solar_payslips` LIMIT 1");
             $pdo->query("SELECT 1 FROM `solar_expense_attachments` LIMIT 1");
@@ -316,6 +392,50 @@ function ensureRequiredTables($pdo, $force = false) {
         } catch (Exception $e) {
             @unlink($stampPath);
         }
+    }
+
+    // Explicitly guarantee centralized auth tables exist even if schema.sql is absent
+    try {
+        $pdo->exec("
+            CREATE TABLE IF NOT EXISTS `solar_auth_credentials` (
+              `id` VARCHAR(64) PRIMARY KEY,
+              `user_id` VARCHAR(64) NOT NULL UNIQUE,
+              `email` VARCHAR(191) NOT NULL UNIQUE,
+              `password_hash` VARCHAR(255) NOT NULL,
+              `role` VARCHAR(64) NOT NULL,
+              `account_type` ENUM('ADMIN', 'EMPLOYEE', 'CUSTOMER') NOT NULL,
+              `linked_entity_id` VARCHAR(64) DEFAULT NULL,
+              `status` VARCHAR(32) DEFAULT 'ACTIVE',
+              `failed_login_attempts` INT DEFAULT 0,
+              `last_login_at` TIMESTAMP NULL DEFAULT NULL,
+              `password_changed_at` TIMESTAMP NULL DEFAULT NULL,
+              `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+              `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+              INDEX `idx_auth_cred_role` (`role`),
+              INDEX `idx_auth_cred_type` (`account_type`),
+              INDEX `idx_auth_cred_linked` (`linked_entity_id`),
+              INDEX `idx_auth_cred_status` (`status`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+        ");
+        $pdo->exec("
+            CREATE TABLE IF NOT EXISTS `solar_auth_sessions` (
+              `id` VARCHAR(128) PRIMARY KEY,
+              `user_id` VARCHAR(64) NOT NULL,
+              `email` VARCHAR(191) NOT NULL,
+              `role` VARCHAR(64) NOT NULL,
+              `account_type` VARCHAR(32) NOT NULL,
+              `linked_entity_id` VARCHAR(64) DEFAULT NULL,
+              `ip_address` VARCHAR(64) DEFAULT NULL,
+              `user_agent` TEXT DEFAULT NULL,
+              `expires_at` TIMESTAMP NOT NULL,
+              `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+              `last_active_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+              INDEX `idx_auth_sess_user_id` (`user_id`),
+              INDEX `idx_auth_sess_expires_at` (`expires_at`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+        ");
+    } catch (Exception $e) {
+        error_log('Notice ensuring core auth tables: ' . $e->getMessage());
     }
 
     $schemaFiles = [
@@ -1750,7 +1870,7 @@ function syncAuthCredentialPhp($pdo, $userId, $email, $passwordHashOrNull, $role
             ');
             $ins->execute(['cred-' . $userId, $userId, $cleanEmail, $finalHash, $role, $accountType, $linkedEntityId ?: $userId, $status]);
         }
-        if (in_array(strtoupper($status), ['DISABLED', 'INACTIVE'], true)) {
+        if (in_array(strtoupper($status), ['DISABLED', 'INACTIVE', 'TERMINATED', 'SUSPENDED'], true)) {
             $pdo->prepare('DELETE FROM `solar_auth_sessions` WHERE `user_id` = ? OR `linked_entity_id` = ? OR LOWER(`email`) = ?')
                 ->execute([$userId, $linkedEntityId ?: $userId, $cleanEmail]);
         }
@@ -1765,8 +1885,8 @@ function getAuthenticatedUserPhp($pdo) {
     if (empty($token)) return null;
     $user = validateDbSession($pdo, $token);
     if (!$user) return null;
-    $status = strtoupper((string)($user['status'] ?? 'ACTIVE'));
-    if (in_array($status, ['DISABLED', 'INACTIVE'], true)) {
+    $status = strtoupper(trim((string)($user['status'] ?? 'ACTIVE')));
+    if (in_array($status, ['DISABLED', 'INACTIVE', 'TERMINATED', 'SUSPENDED'], true)) {
         return null;
     }
     return $user;
@@ -2104,7 +2224,29 @@ $cleanPath = preg_replace('#/+#', '/', rtrim($cleanPath, '/')) ?: '/';
 if (empty($cleanPath)) $cleanPath = '/';
 
 $rawInput = file_get_contents('php://input');
-$body = json_decode($rawInput, true) ?: [];
+$body = [];
+if (is_string($rawInput) && trim($rawInput) !== '') {
+    $decodedBody = json_decode($rawInput, true);
+    if (json_last_error() === JSON_ERROR_NONE && is_array($decodedBody)) {
+        $body = $decodedBody;
+    } else {
+        $contentType = strtolower((string)($_SERVER['CONTENT_TYPE'] ?? ''));
+        if (strpos($contentType, 'application/json') !== false || preg_match('/^[\{\[]/', ltrim($rawInput))) {
+            http_response_code(400);
+            echo json_encode([
+                'success' => false,
+                'code' => 'INVALID_JSON',
+                'requestId' => $requestId,
+                'error' => 'Invalid JSON request payload.',
+                'message' => 'Invalid JSON request payload.'
+            ]);
+            exit;
+        }
+    }
+}
+if (empty($body) && !empty($_POST) && is_array($_POST)) {
+    $body = $_POST;
+}
 
 // ==========================================================
 // 7B. SECURITY HELPERS & GLOBAL DENY-BY-DEFAULT AUTH GUARD
@@ -2216,10 +2358,24 @@ function matchesEmployeeActorPhp($empRecord, $actor) {
     return false;
 }
 
-function isSelfWorkforceTargetPhp($actor, $targetId) {
-    $normTarget = strtolower(trim((string)$targetId));
-    if ($normTarget === '') return false;
+function isSelfWorkforceTargetPhp($actor, $target) {
+    if (!$actor) return false;
     $ctx = buildActorIdSetPhp($actor);
+    if (is_array($target)) {
+        $targetEmail = strtolower(trim((string)($target['email'] ?? '')));
+        if ($ctx['email'] !== '' && $targetEmail !== '' && $ctx['email'] === $targetEmail) {
+            return true;
+        }
+        foreach (['userId', 'user_id', 'employeeId', 'employee_id', 'employeeCode', 'employee_code', 'id', 'authUid', 'auth_uid'] as $k) {
+            $tid = strtolower(trim((string)($target[$k] ?? '')));
+            if ($tid !== '' && in_array($tid, $ctx['ids'], true)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    $normTarget = strtolower(trim((string)$target));
+    if ($normTarget === '') return false;
     return in_array($normTarget, $ctx['ids'], true);
 }
 
@@ -2338,28 +2494,6 @@ function isWorkforceSupervisorActorPhp($pdo, $actor) {
         return true;
     }
     return hasAclPermissionPhp($pdo, $actor['role'] ?? '', ['live_tracking.view', 'hr.attendance.view'], []);
-}
-
-function isSelfWorkforceTargetPhp($actor, $rec) {
-    if (!$actor || !is_array($rec)) return false;
-    $actorIds = array_values(array_filter(array_unique([
-        trim((string)($actor['id'] ?? '')),
-        trim((string)($actor['employeeId'] ?? '')),
-        trim((string)($actor['linkedEntityId'] ?? '')),
-        trim((string)($actor['employeeCode'] ?? '')),
-    ]), function ($v) { return $v !== ''; }));
-    $actorEmail = strtolower(trim((string)($actor['email'] ?? '')));
-
-    $targetIds = array_values(array_filter([
-        trim((string)($rec['userId'] ?? '')),
-        trim((string)($rec['employeeId'] ?? '')),
-        trim((string)($rec['employeeCode'] ?? '')),
-    ], function ($v) { return $v !== ''; }));
-    foreach ($targetIds as $tid) {
-        if (in_array($tid, $actorIds, true)) return true;
-    }
-    $targetEmail = strtolower(trim((string)($rec['email'] ?? '')));
-    return $actorEmail !== '' && $targetEmail !== '' && $actorEmail === $targetEmail;
 }
 
 $isPublicRoutePhp = (
@@ -11161,12 +11295,16 @@ if ($method === 'POST' && in_array($cleanPath, ['/auth/login', '/auth/login/']))
     ensureRequiredTables($pdo);
     enforceAuthRateLimitPhp($pdo, $cleanPath);
 
-    $email = strtolower(trim($body['email'] ?? ''));
-    $password = trim($body['password'] ?? '');
+    $rawEmail = $body['email'] ?? '';
+    $rawPassword = $body['password'] ?? '';
+    if (!is_string($rawEmail) && !is_numeric($rawEmail)) $rawEmail = '';
+    if (!is_string($rawPassword) && !is_numeric($rawPassword)) $rawPassword = '';
+    $email = strtolower(trim((string)$rawEmail));
+    $password = trim((string)$rawPassword);
 
     if (empty($email) || empty($password)) {
         http_response_code(400);
-        echo json_encode(['success' => false, 'message' => 'Email and password are required.']);
+        echo json_encode(['success' => false, 'code' => 'MISSING_CREDENTIALS', 'message' => 'Email and password are required.']);
         exit;
     }
 
@@ -11185,7 +11323,7 @@ if ($method === 'POST' && in_array($cleanPath, ['/auth/login', '/auth/login/']))
             $credStatusUpper = strtoupper(trim((string)($cred['status'] ?? 'ACTIVE')));
             if (in_array($credStatusUpper, ['DISABLED', 'INACTIVE', 'TERMINATED', 'SUSPENDED'], true)) {
                 http_response_code(403);
-                echo json_encode(['success' => false, 'message' => 'Account has been disabled. Please contact system administrator.']);
+                echo json_encode(['success' => false, 'code' => 'ACCOUNT_DISABLED', 'message' => 'Account has been disabled. Please contact system administrator.']);
                 exit;
             }
 
@@ -11195,16 +11333,18 @@ if ($method === 'POST' && in_array($cleanPath, ['/auth/login', '/auth/login/']))
             if ($credMatches) {
                 // If stored password was plaintext, securely upgrade to bcrypt hash (preserve existing bcrypt/argon2 hashes)
                 if (!str_starts_with($storedHash, '$2') && !str_starts_with($storedHash, '$argon2')) {
-                    $newHash = password_hash($password, PASSWORD_BCRYPT, ['cost' => 10]);
-                    $up = $pdo->prepare('UPDATE `solar_auth_credentials` SET `password_hash` = ?, `password_changed_at` = NOW() WHERE `id` = ?');
-                    $up->execute([$newHash, $cred['id']]);
+                    try {
+                        $newHash = password_hash($password, PASSWORD_BCRYPT, ['cost' => 10]);
+                        $up = $pdo->prepare('UPDATE `solar_auth_credentials` SET `password_hash` = ?, `password_changed_at` = NOW() WHERE `id` = ?');
+                        $up->execute([$newHash, $cred['id']]);
+                    } catch (Throwable $e) {}
                 }
 
                 // Update login statistics
                 try {
                     $upLogin = $pdo->prepare('UPDATE `solar_auth_credentials` SET `last_login_at` = NOW(), `failed_login_attempts` = 0 WHERE `id` = ?');
                     $upLogin->execute([$cred['id']]);
-                } catch (Exception $e) {}
+                } catch (Throwable $e) {}
 
                 $accountType = strtoupper(trim((string)($cred['account_type'] ?? 'ADMIN')));
                 $linkedEntityId = $cred['linked_entity_id'] ?: $cred['user_id'];
@@ -11216,7 +11356,7 @@ if ($method === 'POST' && in_array($cleanPath, ['/auth/login', '/auth/login/']))
                     $c = $stmtC->fetch(PDO::FETCH_ASSOC);
                     if ($c && in_array(strtoupper(trim((string)($c['status'] ?? 'ACTIVE'))), ['DISABLED', 'INACTIVE', 'TERMINATED', 'SUSPENDED'], true)) {
                         http_response_code(403);
-                        echo json_encode(['success' => false, 'message' => 'Account has been disabled. Please contact system administrator.']);
+                        echo json_encode(['success' => false, 'code' => 'ACCOUNT_DISABLED', 'message' => 'Account has been disabled. Please contact system administrator.']);
                         exit;
                     }
                     $resolvedCustId = preg_replace('/^usr-/', '', (string)($c['id'] ?? $cred['user_id']));
@@ -11238,28 +11378,32 @@ if ($method === 'POST' && in_array($cleanPath, ['/auth/login', '/auth/login/']))
                     $linkedEntityId = $c['id'] ?? $resolvedCustId;
                 } else {
                     $lookupUser = function () use ($pdo, $cred, $email, $accountType) {
-                        $stmtU = $pdo->prepare('SELECT * FROM `solar_users` WHERE `id` = ? OR LOWER(email) = ? LIMIT 1');
-                        $stmtU->execute([$cred['user_id'], $email]);
-                        $u = $stmtU->fetch(PDO::FETCH_ASSOC);
-                        if (!$u) return null;
-                        $uStat = strtoupper(trim((string)($u['status'] ?? 'ACTIVE')));
-                        if (in_array($uStat, ['DISABLED', 'INACTIVE', 'TERMINATED', 'SUSPENDED'], true)) {
-                            return ['__disabled' => true];
+                        try {
+                            $stmtU = $pdo->prepare('SELECT * FROM `solar_users` WHERE `id` = ? OR LOWER(email) = ? LIMIT 1');
+                            $stmtU->execute([$cred['user_id'], $email]);
+                            $u = $stmtU->fetch(PDO::FETCH_ASSOC);
+                            if (!$u) return null;
+                            $uStat = strtoupper(trim((string)($u['status'] ?? 'ACTIVE')));
+                            if (in_array($uStat, ['DISABLED', 'INACTIVE', 'TERMINATED', 'SUSPENDED'], true)) {
+                                return ['__disabled' => true];
+                            }
+                            return [
+                                'id' => $u['id'],
+                                'userId' => $u['id'],
+                                'employeeId' => $u['employee_id'] ?? $u['id'],
+                                'name' => $u['name'] ?? 'User',
+                                'email' => $u['email'],
+                                'role' => $cred['role'] ?: ($u['role'] ?? 'Admin'),
+                                'phone' => $u['phone'] ?? '',
+                                'department' => $u['department'] ?? 'Administration',
+                                'designation' => $u['designation'] ?? 'Staff',
+                                'isFieldWorker' => (bool)($u['is_field_worker'] ?? false),
+                                'accountType' => $accountType,
+                                'status' => $u['status'] ?? 'ACTIVE'
+                            ];
+                        } catch (Throwable $e) {
+                            return null;
                         }
-                        return [
-                            'id' => $u['id'],
-                            'userId' => $u['id'],
-                            'employeeId' => $u['employee_id'] ?? $u['id'],
-                            'name' => $u['name'] ?? 'User',
-                            'email' => $u['email'],
-                            'role' => $cred['role'] ?: ($u['role'] ?? 'Admin'),
-                            'phone' => $u['phone'] ?? '',
-                            'department' => $u['department'] ?? 'Administration',
-                            'designation' => $u['designation'] ?? 'Staff',
-                            'isFieldWorker' => (bool)($u['is_field_worker'] ?? false),
-                            'accountType' => $accountType,
-                            'status' => $u['status'] ?? 'ACTIVE'
-                        ];
                     };
 
                     $lookupEmployee = function () use ($pdo, $cred, $linkedEntityId, $email, $accountType) {
@@ -11268,17 +11412,17 @@ if ($method === 'POST' && in_array($cleanPath, ['/auth/login', '/auth/login/']))
                             $stmtE = $pdo->prepare('SELECT * FROM `solar_employees` WHERE `id` = ? OR `id` = ? OR `auth_uid` = ? OR LOWER(email) = ? LIMIT 1');
                             $stmtE->execute([$linkedEntityId, $cred['user_id'], $cred['user_id'], $email]);
                             $emp = $stmtE->fetch(PDO::FETCH_ASSOC);
-                        } catch (Exception $e) {}
+                        } catch (Throwable $e) {}
                         if (!$emp) {
                             try {
                                 $stmtEOld = $pdo->prepare('SELECT * FROM `solar_employee` WHERE `id` = ? OR `id` = ? OR `auth_uid` = ? OR LOWER(email) = ? LIMIT 1');
                                 $stmtEOld->execute([$linkedEntityId, $cred['user_id'], $cred['user_id'], $email]);
                                 $emp = $stmtEOld->fetch(PDO::FETCH_ASSOC);
-                            } catch (Exception $e) {}
+                            } catch (Throwable $e) {}
                         }
                         if (!$emp) return null;
                         $eDisabled = (isset($emp['login_enabled']) && intval($emp['login_enabled']) === 0)
-                            || in_array(strtoupper(trim((string)($emp['status'] ?? 'ACTIVE'))), ['DISABLED', 'INACTIVE', 'TERMINATED'], true)
+                            || in_array(strtoupper(trim((string)($emp['status'] ?? 'ACTIVE'))), ['DISABLED', 'INACTIVE', 'TERMINATED', 'SUSPENDED'], true)
                             || strtoupper(trim((string)($emp['account_status'] ?? 'ACTIVE'))) === 'DISABLED';
                         if ($eDisabled) {
                             return ['__disabled' => true];
@@ -11306,7 +11450,7 @@ if ($method === 'POST' && in_array($cleanPath, ['/auth/login', '/auth/login/']))
 
                     if (is_array($resolvedProfile) && !empty($resolvedProfile['__disabled'])) {
                         http_response_code(403);
-                        echo json_encode(['success' => false, 'message' => 'Account has been disabled. Please contact system administrator.']);
+                        echo json_encode(['success' => false, 'code' => 'ACCOUNT_DISABLED', 'message' => 'Account has been disabled. Please contact system administrator.']);
                         exit;
                     }
                     if ($resolvedProfile) {
@@ -11315,7 +11459,10 @@ if ($method === 'POST' && in_array($cleanPath, ['/auth/login', '/auth/login/']))
                 }
             }
         }
-    } catch (Exception $e) {
+    } catch (Throwable $e) {
+        if (isDbConnectionThrowablePhp($e)) {
+            emitFatalSafeJsonErrorPhp(503, 'DB_UNAVAILABLE', 'Database connection temporarily unavailable. Please retry shortly.', $requestId);
+        }
         error_log('Notice during solar_auth_credentials login check: ' . $e->getMessage());
     }
 
@@ -11338,7 +11485,7 @@ if ($method === 'POST' && in_array($cleanPath, ['/auth/login', '/auth/login/']))
                         $storedHash = password_hash($password, PASSWORD_BCRYPT, ['cost' => 10]);
                         $up = $pdo->prepare('UPDATE `solar_users` SET `password` = ? WHERE `id` = ?');
                         $up->execute([$storedHash, $user['id']]);
-                    } catch (Exception $e) {}
+                    } catch (Throwable $e) {}
                 }
 
                 if ($matches) {
@@ -11367,7 +11514,10 @@ if ($method === 'POST' && in_array($cleanPath, ['/auth/login', '/auth/login/']))
                     }
                 }
             }
-        } catch (PDOException $e) {
+        } catch (Throwable $e) {
+            if (isDbConnectionThrowablePhp($e)) {
+                emitFatalSafeJsonErrorPhp(503, 'DB_UNAVAILABLE', 'Database connection temporarily unavailable. Please retry shortly.', $requestId);
+            }
             error_log('User query error: ' . $e->getMessage());
         }
     }
@@ -11380,14 +11530,14 @@ if ($method === 'POST' && in_array($cleanPath, ['/auth/login', '/auth/login/']))
                 $stmtEmp = $pdo->prepare('SELECT * FROM `solar_employees` WHERE LOWER(email) = ? LIMIT 1');
                 $stmtEmp->execute([$email]);
                 $emp = $stmtEmp->fetch(PDO::FETCH_ASSOC);
-            } catch (Exception $e) {}
+            } catch (Throwable $e) {}
 
             if (!$emp) {
                 try {
                     $stmtEmpOld = $pdo->prepare('SELECT * FROM `solar_employee` WHERE LOWER(email) = ? LIMIT 1');
                     $stmtEmpOld->execute([$email]);
                     $emp = $stmtEmpOld->fetch(PDO::FETCH_ASSOC);
-                } catch (Exception $e) {}
+                } catch (Throwable $e) {}
             }
 
             if ($emp) {
@@ -11395,7 +11545,7 @@ if ($method === 'POST' && in_array($cleanPath, ['/auth/login', '/auth/login/']))
                 $eMatches = !empty($ePass) && (password_verify($password, $ePass) || hash_equals($ePass, $password));
                 if ($eMatches) {
                     $eDisabled = (isset($emp['login_enabled']) && intval($emp['login_enabled']) === 0)
-                        || in_array(strtoupper(trim((string)($emp['status'] ?? 'ACTIVE'))), ['DISABLED', 'INACTIVE', 'TERMINATED'], true)
+                        || in_array(strtoupper(trim((string)($emp['status'] ?? 'ACTIVE'))), ['DISABLED', 'INACTIVE', 'TERMINATED', 'SUSPENDED'], true)
                         || strtoupper(trim((string)($emp['account_status'] ?? 'ACTIVE'))) === 'DISABLED';
                     if ($eDisabled) {
                         $disabledAccountMsg = 'Account has been disabled. Please contact system administrator.';
@@ -11425,7 +11575,11 @@ if ($method === 'POST' && in_array($cleanPath, ['/auth/login', '/auth/login/']))
                     }
                 }
             }
-        } catch (Exception $e) {}
+        } catch (Throwable $e) {
+            if (isDbConnectionThrowablePhp($e)) {
+                emitFatalSafeJsonErrorPhp(503, 'DB_UNAVAILABLE', 'Database connection temporarily unavailable. Please retry shortly.', $requestId);
+            }
+        }
     }
 
     // 4. Quaternary fallback via solar_customers table
@@ -11446,7 +11600,7 @@ if ($method === 'POST' && in_array($cleanPath, ['/auth/login', '/auth/login/']))
                             $cHash = password_hash($password, PASSWORD_BCRYPT, ['cost' => 10]);
                             try {
                                 $pdo->prepare('UPDATE `solar_customers` SET `password` = ? WHERE `id` = ?')->execute([$cHash, $cust['id']]);
-                            } catch (Exception $e) {}
+                            } catch (Throwable $e) {}
                         }
                         $accountType = 'CUSTOMER';
                         $rawCustId = preg_replace('/^usr-/', '', (string)$cust['id']);
@@ -11470,25 +11624,42 @@ if ($method === 'POST' && in_array($cleanPath, ['/auth/login', '/auth/login/']))
                     }
                 }
             }
-        } catch (Exception $e) {}
+        } catch (Throwable $e) {
+            if (isDbConnectionThrowablePhp($e)) {
+                emitFatalSafeJsonErrorPhp(503, 'DB_UNAVAILABLE', 'Database connection temporarily unavailable. Please retry shortly.', $requestId);
+            }
+        }
     }
 
     if ($disabledAccountMsg) {
         http_response_code(403);
-        echo json_encode(['success' => false, 'message' => $disabledAccountMsg]);
+        echo json_encode(['success' => false, 'code' => 'ACCOUNT_DISABLED', 'message' => $disabledAccountMsg]);
         exit;
     }
 
     if ($authenticatedUser) {
-        // Persist session into MySQL solar_auth_sessions
-        $sessionToken = createDbSession(
-            $pdo,
-            $authenticatedUser['id'],
-            $authenticatedUser['email'],
-            $authenticatedUser['role'],
-            $accountType,
-            $linkedEntityId
-        );
+        try {
+            // Persist session into MySQL solar_auth_sessions
+            $sessionToken = createDbSession(
+                $pdo,
+                $authenticatedUser['id'],
+                $authenticatedUser['email'],
+                $authenticatedUser['role'],
+                $accountType,
+                $linkedEntityId
+            );
+        } catch (Throwable $sessErr) {
+            error_log("[RejoyAPI][reqId={$requestId}] Failed creating MySQL session during login: " . $sessErr->getMessage());
+            $isDbDown = isDbConnectionThrowablePhp($sessErr);
+            emitFatalSafeJsonErrorPhp(
+                $isDbDown ? 503 : 500,
+                $isDbDown ? 'DB_UNAVAILABLE' : 'SESSION_CREATE_FAILED',
+                $isDbDown
+                    ? 'Database connection temporarily unavailable. Please retry shortly.'
+                    : 'Unable to initialize user session. Please try again.',
+                $requestId
+            );
+        }
 
         // Issue HttpOnly, Secure, SameSite, and Partitioned session cookies
         setServerSessionCookie($sessionToken);
@@ -11505,6 +11676,7 @@ if ($method === 'POST' && in_array($cleanPath, ['/auth/login', '/auth/login/']))
     http_response_code(401);
     echo json_encode([
         'success' => false,
+        'code' => 'INVALID_CREDENTIALS',
         'message' => 'Invalid credentials. Please verify your email and password in MySQL.'
     ]);
     exit;
@@ -11517,6 +11689,7 @@ if ($method === 'GET' && in_array($cleanPath, ['/auth/me', '/auth/me/', '/auth/v
         http_response_code(401);
         echo json_encode([
             'success' => false,
+            'code' => 'AUTH_REQUIRED',
             'message' => 'Authentication required. No session token provided in cookie or headers.'
         ]);
         exit;
@@ -11527,6 +11700,7 @@ if ($method === 'GET' && in_array($cleanPath, ['/auth/me', '/auth/me/', '/auth/v
         http_response_code(503);
         echo json_encode([
             'success' => false,
+            'code' => 'DB_UNAVAILABLE',
             'message' => 'Database connection temporarily unavailable. Session preserved in browser.'
         ]);
         exit;
@@ -11539,6 +11713,7 @@ if ($method === 'GET' && in_array($cleanPath, ['/auth/me', '/auth/me/', '/auth/v
         http_response_code(401);
         echo json_encode([
             'success' => false,
+            'code' => 'SESSION_INVALID',
             'message' => 'Session expired or not found in MySQL authoritative store.'
         ]);
         exit;
@@ -11549,6 +11724,7 @@ if ($method === 'GET' && in_array($cleanPath, ['/auth/me', '/auth/me/', '/auth/v
         http_response_code(403);
         echo json_encode([
             'success' => false,
+            'code' => 'ACCOUNT_DISABLED',
             'message' => 'Account has been disabled. Please contact system administrator.'
         ]);
         exit;
@@ -11569,11 +11745,14 @@ if ($method === 'GET' && in_array($cleanPath, ['/auth/me', '/auth/me/', '/auth/v
 // POST /api/auth/logout - Terminate Session in MySQL & Clear Session Cookies
 if ($method === 'POST' && in_array($cleanPath, ['/auth/logout', '/auth/logout/'])) {
     $token = extractIncomingSessionToken();
-    $pdo = getDbConnection($dbConfig);
-    ensureRequiredTables($pdo);
-
-    if (!empty($token)) {
-        destroyDbSession($pdo, $token);
+    try {
+        if (!empty($token)) {
+            $pdo = getDbConnection($dbConfig);
+            ensureRequiredTables($pdo);
+            destroyDbSession($pdo, $token);
+        }
+    } catch (Throwable $e) {
+        error_log("[RejoyAPI][reqId={$requestId}] Logout session cleanup notice: " . $e->getMessage());
     }
     clearServerSessionCookie();
 

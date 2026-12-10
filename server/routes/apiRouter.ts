@@ -864,24 +864,39 @@ apiRouter.get(['/auth/registration-status', '/auth/registration-status/'], async
 });
 
 
+function isDbUnavailableError(err: any): boolean {
+  const code = String(err?.code || '').toUpperCase();
+  const name = String(err?.name || '');
+  const msg = String(err?.message || '');
+  return (
+    code === 'DB_UNAVAILABLE' ||
+    err?.statusCode === 503 ||
+    name === 'DbConnectionError' ||
+    ['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'PROTOCOL_CONNECTION_LOST', 'PROTOCOL_ENQUEUE_AFTER_FATAL_ERROR', 'ER_CON_COUNT_ERROR'].includes(code) ||
+    /MySQL database.*is disconnected|Database environment variables are not configured|Connection lost|connect ECONNREFUSED|PROTOCOL_CONNECTION_LOST/i.test(msg)
+  );
+}
+
 apiRouter.post(['/auth/register', '/auth/register/'], authRateLimiter, async (req: Request, res: Response) => {
   try {
     const { name, email, password, confirmPassword, phone, department, designation } = req.body || {};
 
-    if (!name || !email || !password) {
-      res.status(400).json({ success: false, message: 'Name, email, and password are required.' });
+    if (typeof name !== 'string' || typeof email !== 'string' || typeof password !== 'string' || !name.trim() || !email.trim() || !password.trim()) {
+      res.status(400).json({ success: false, code: 'VALIDATION_ERROR', message: 'Name, email, and password are required.' });
       return;
     }
 
     if (confirmPassword && password !== confirmPassword) {
-      res.status(400).json({ success: false, message: 'Passwords do not match.' });
+      res.status(400).json({ success: false, code: 'VALIDATION_ERROR', message: 'Passwords do not match.' });
       return;
     }
 
     if (String(password).length < 6) {
-      res.status(400).json({ success: false, message: 'Password must be at least 6 characters long.' });
+      res.status(400).json({ success: false, code: 'VALIDATION_ERROR', message: 'Password must be at least 6 characters long.' });
       return;
     }
+
+    await dbManager.ensureConnected().catch(() => false);
 
     // Check if caller has an active Admin session (never trust arbitrary non-empty tokens)
     const callerUser = (req as any).user;
@@ -935,28 +950,36 @@ apiRouter.post(['/auth/register', '/auth/register/'], authRateLimiter, async (re
       token: sessionToken
     });
   } catch (err: any) {
-    const msg = err?.message || 'Registration failed';
-    const isUnavailable = err?.code === 'DB_UNAVAILABLE' || err?.statusCode === 503;
-    const isConflict = msg.includes('already exists') || msg.includes('already registered');
-    const isForbidden = msg.includes('registration is closed');
-    res.status(isUnavailable ? 503 : isConflict ? 409 : isForbidden ? 403 : 500).json({
+    const rawMsg = String(err?.message || 'Registration failed');
+    const isUnavailable = isDbUnavailableError(err);
+    const isConflict = rawMsg.includes('already exists') || rawMsg.includes('already registered');
+    const isForbidden = rawMsg.includes('registration is closed');
+    const isBadInput = rawMsg.includes('is required') || rawMsg.includes('must be at least');
+    const statusCode = isUnavailable ? 503 : isConflict ? 409 : isForbidden ? 403 : isBadInput ? 400 : 500;
+    const safeMsg = isUnavailable
+      ? 'Database service is temporarily unavailable. Please retry shortly.'
+      : scrubClientErrorMessage(err, 'Registration failed. Please try again.', statusCode);
+    res.status(statusCode).json({
       success: false,
-      code: err?.code,
-      message: msg
+      code: isUnavailable ? 'DB_UNAVAILABLE' : (err?.code || 'REGISTRATION_ERROR'),
+      error: safeMsg,
+      message: safeMsg
     });
   }
 });
 
 apiRouter.post(['/auth/login', '/auth/login/'], authRateLimiter, async (req: Request, res: Response) => {
+  const requestId = (req as any).requestId || String(res.getHeader('X-Request-Id') || '');
   try {
     const { email, password } = req.body || {};
-    if (!email || !password) {
-      res.status(400).json({ success: false, message: 'Email and password are required.' });
+    if (typeof email !== 'string' || typeof password !== 'string' || !email.trim() || !password.trim()) {
+      res.status(400).json({ success: false, code: 'MISSING_CREDENTIALS', requestId, message: 'Email and password are required.' });
       return;
     }
 
-    const cleanEmail = String(email).trim().toLowerCase();
-    const cleanPass = String(password).trim();
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanPass = password.trim();
+    await dbManager.ensureConnected().catch(() => false);
     const pool = dbManager.getPool();
 
     let authResult: { user: any; sessionToken: string } | null = null;
@@ -969,10 +992,13 @@ apiRouter.post(['/auth/login', '/auth/login/'], authRateLimiter, async (req: Req
         });
       } catch (authErr: any) {
         if (String(authErr?.message || '').toLowerCase().includes('disabled')) {
-          res.status(403).json({ success: false, message: authErr.message });
+          res.status(403).json({ success: false, code: 'ACCOUNT_DISABLED', requestId, message: authErr.message });
           return;
         }
-        console.warn('[Login] Centralized auth check notice:', authErr?.message || authErr);
+        if (isDbUnavailableError(authErr)) {
+          throw authErr;
+        }
+        console.warn(`[Login][reqId=${requestId}] Centralized auth check notice:`, authErr?.message || authErr);
       }
     }
 
@@ -983,7 +1009,7 @@ apiRouter.post(['/auth/login', '/auth/login/'], authRateLimiter, async (req: Req
         legacyUser = await dbManager.authenticateUser(cleanEmail, cleanPass);
       } catch (legacyErr: any) {
         if (String(legacyErr?.message || '').toLowerCase().includes('disabled')) {
-          res.status(403).json({ success: false, message: legacyErr.message });
+          res.status(403).json({ success: false, code: 'ACCOUNT_DISABLED', requestId, message: legacyErr.message });
           return;
         }
         throw legacyErr;
@@ -995,8 +1021,9 @@ apiRouter.post(['/auth/login', '/auth/login/'], authRateLimiter, async (req: Req
             ? 'CUSTOMER'
             : (upperRole === 'ADMIN' || upperRole === 'SUPER ADMIN' ? 'ADMIN' : 'EMPLOYEE');
         let sessToken = '';
-        if (pool) {
-          sessToken = await authService.createSession(pool, {
+        const activePool = dbManager.getPool();
+        if (activePool) {
+          sessToken = await authService.createSession(activePool, {
             userId: legacyUser.id,
             email: legacyUser.email,
             role: legacyUser.role || 'Admin',
@@ -1025,16 +1052,24 @@ apiRouter.post(['/auth/login', '/auth/login/'], authRateLimiter, async (req: Req
     } else {
       res.status(401).json({
         success: false,
+        code: 'INVALID_CREDENTIALS',
+        requestId,
         message: 'Invalid credentials. Please verify your email and password in MySQL.'
       });
     }
   } catch (err: any) {
-    const isUnavailable = err?.code === 'DB_UNAVAILABLE' || err?.statusCode === 503;
-    res.status(isUnavailable ? 503 : 500).json({
+    console.error(`[Auth Login Error][reqId=${requestId}]:`, err?.message || err);
+    const isUnavailable = isDbUnavailableError(err);
+    const statusCode = isUnavailable ? 503 : 500;
+    const safeMsg = isUnavailable
+      ? 'Database service is temporarily unavailable. Please retry shortly.'
+      : scrubClientErrorMessage(err, 'Authentication service encountered an unexpected error. Please try again.', statusCode);
+    res.status(statusCode).json({
       success: false,
-      code: err?.code,
-      message: err?.message || 'Authentication error',
-      error: err?.message || 'Authentication error'
+      code: isUnavailable ? 'DB_UNAVAILABLE' : (err?.code || 'AUTH_SERVER_ERROR'),
+      requestId,
+      message: safeMsg,
+      error: safeMsg
     });
   }
 });
@@ -1067,11 +1102,11 @@ apiRouter.get(['/auth/me', '/auth/me/', '/auth/verify', '/auth/verify/'], async 
         return;
       }
       if (sessVerification.reason === 'DISABLED') {
-        res.status(403).json({ success: false, message: sessVerification.error || 'Account has been disabled. Please contact system administrator.' });
+        res.status(403).json({ success: false, code: 'ACCOUNT_DISABLED', requestId, message: sessVerification.error || 'Account has been disabled. Please contact system administrator.' });
         return;
       }
       if (sessVerification.reason === 'EXPIRED' || isOpaqueSessionToken(token)) {
-        res.status(401).json({ success: false, message: sessVerification.error || 'Session expired or invalid.' });
+        res.status(401).json({ success: false, code: 'SESSION_INVALID', requestId, message: sessVerification.error || 'Session expired or invalid.' });
         return;
       }
     }
@@ -1079,18 +1114,18 @@ apiRouter.get(['/auth/me', '/auth/me/', '/auth/verify', '/auth/verify/'], async 
     // 2. Fallback verification via HMAC token (only when non-revoked JWT and not rejected by MySQL session store)
     const verification = verifyToken(token);
     if (!verification.valid || !verification.payload) {
-      res.status(401).json({ success: false, message: verification.error || 'Session expired or invalid.' });
+      res.status(401).json({ success: false, code: 'SESSION_INVALID', requestId, message: verification.error || 'Session expired or invalid.' });
       return;
     }
 
     const user = await dbManager.findUserByIdOrEmail(verification.payload.sub || verification.payload.email);
     if (!user) {
-      res.status(401).json({ success: false, message: 'User account not found or has been removed from database.' });
+      res.status(401).json({ success: false, code: 'SESSION_INVALID', requestId, message: 'User account not found or has been removed from database.' });
       return;
     }
 
     if (['DISABLED', 'INACTIVE', 'TERMINATED', 'SUSPENDED'].includes(String(user.status || 'ACTIVE').trim().toUpperCase())) {
-      res.status(403).json({ success: false, message: 'Account has been disabled. Please contact system administrator.' });
+      res.status(403).json({ success: false, code: 'ACCOUNT_DISABLED', requestId, message: 'Account has been disabled. Please contact system administrator.' });
       return;
     }
 
@@ -1100,12 +1135,16 @@ apiRouter.get(['/auth/me', '/auth/me/', '/auth/verify', '/auth/verify/'], async 
       token
     });
   } catch (err: any) {
-    const isUnavailable = err?.code === 'DB_UNAVAILABLE' || err?.statusCode === 503;
+    console.error(`[Auth Verify Error][reqId=${requestId}]:`, err?.message || err);
+    const isUnavailable = isDbUnavailableError(err);
     const statusCode = isUnavailable ? 503 : 500;
-    const safeMsg = scrubClientErrorMessage(err, 'Session verification failed', statusCode);
+    const safeMsg = isUnavailable
+      ? 'Database service is temporarily unavailable. Session preserved in browser.'
+      : scrubClientErrorMessage(err, 'Session verification failed. Please retry shortly.', statusCode);
     res.status(statusCode).json({
       success: false,
-      code: err?.code,
+      code: isUnavailable ? 'DB_UNAVAILABLE' : (err?.code || 'SESSION_VERIFY_ERROR'),
+      requestId,
       message: safeMsg,
       error: safeMsg
     });
@@ -1114,19 +1153,27 @@ apiRouter.get(['/auth/me', '/auth/me/', '/auth/verify', '/auth/verify/'], async 
 
 // Explicit Logout Endpoint (/api/auth/logout)
 apiRouter.post(['/auth/logout', '/auth/logout/'], async (req: Request, res: Response) => {
-  const token = extractSessionToken(req);
-  if (token) {
-    revokeToken(token);
+  try {
+    const token = extractSessionToken(req);
+    if (token) {
+      revokeToken(token);
+    }
+    const pool = dbManager.getPool();
+    if (token && pool) {
+      await authService.destroySession(pool, token).catch(() => {});
+    }
+    authService.clearSessionCookie(res, req);
+    res.json({
+      success: true,
+      message: 'Session cleared and logged out successfully.'
+    });
+  } catch (err: any) {
+    console.warn('[Auth Logout Notice]:', err?.message || err);
+    res.status(200).json({
+      success: true,
+      message: 'Session cleared and logged out.'
+    });
   }
-  const pool = dbManager.getPool();
-  if (token && pool) {
-    await authService.destroySession(pool, token).catch(() => {});
-  }
-  authService.clearSessionCookie(res, req);
-  res.json({
-    success: true,
-    message: 'Session cleared and logged out successfully.'
-  });
 });
 
 // Password Change Endpoint (/api/auth/change-password)

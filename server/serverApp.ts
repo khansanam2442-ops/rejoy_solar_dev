@@ -1432,15 +1432,83 @@ async function createServerApp(httpServer?: http.Server) {
   });
 
   // Explicit 404 handler for unknown API routes (registered after all API routes, before static/SPA)
-  // Ensures any unmatched /api or /api/* (or stripped /accounting/*) requests return a genuine JSON error response, never index.html
-  app.all(['/api', '/api/*', '/accounting', '/accounting/*'], (req, res) => {
+  // Ensures any unmatched /api or /api/* (or stripped /auth/*, /accounting/*) requests return a genuine JSON error response, never index.html
+  app.all(['/api', '/api/*', '/auth', '/auth/*', '/accounting', '/accounting/*'], (req, res) => {
     res.status(404).json({
       success: false,
+      code: 'NOT_FOUND',
       error: req.originalUrl.includes('/accounting') ? 'Accounting API endpoint not found' : 'API endpoint not found',
       path: req.originalUrl,
       method: req.method
     });
   });
+
+  // Global JSON error handler for API/Auth routes (handles malformed JSON, payload-too-large, DB unavailability, and unexpected errors without HTML 500s)
+  const jsonApiErrorHandler: express.ErrorRequestHandler = (err: any, req, res, next) => {
+    if (res.headersSent) {
+      return next(err);
+    }
+    const reqUrl = String(req.originalUrl || req.url || '');
+    const isApiLike =
+      reqUrl.startsWith('/api') ||
+      reqUrl.startsWith('/auth') ||
+      reqUrl.startsWith('/accounting') ||
+      String(req.headers.accept || '').includes('application/json');
+
+    if (!isApiLike) {
+      return next(err);
+    }
+
+    const requestId = (req as any).requestId || String(res.getHeader('X-Request-Id') || '');
+    if (err?.type === 'entity.parse.failed' || err instanceof SyntaxError) {
+      res.status(400).json({
+        success: false,
+        code: 'INVALID_JSON',
+        ...(requestId ? { requestId } : {}),
+        error: 'Invalid JSON request payload.',
+        message: 'Invalid JSON request payload.'
+      });
+      return;
+    }
+    if (err?.type === 'entity.too.large' || err?.status === 413) {
+      res.status(413).json({
+        success: false,
+        code: 'PAYLOAD_TOO_LARGE',
+        ...(requestId ? { requestId } : {}),
+        error: 'Request payload exceeds maximum allowed size.',
+        message: 'Request payload exceeds maximum allowed size.'
+      });
+      return;
+    }
+
+    const errCode = String(err?.code || '').toUpperCase();
+    const isUnavailable =
+      errCode === 'DB_UNAVAILABLE' ||
+      err?.statusCode === 503 ||
+      err?.name === 'DbConnectionError' ||
+      ['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'PROTOCOL_CONNECTION_LOST'].includes(errCode);
+
+    const statusCode = isUnavailable
+      ? 503
+      : (typeof err?.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 600
+        ? err.statusCode
+        : (typeof err?.status === 'number' && err.status >= 400 && err.status < 600 ? err.status : 500));
+
+    const safeMessage = isUnavailable
+      ? 'Database service is temporarily unavailable. Please retry shortly.'
+      : scrubClientErrorMessage(err, 'Internal server error while processing request.', statusCode);
+
+    console.error(`[Express JSON Error][reqId=${requestId || 'n/a'}] ${req.method} ${reqUrl} -> ${statusCode}:`, err?.message || err);
+    res.status(statusCode).json({
+      success: false,
+      code: isUnavailable ? 'DB_UNAVAILABLE' : (err?.code || 'SERVER_ERROR'),
+      ...(requestId ? { requestId } : {}),
+      error: safeMessage,
+      message: safeMessage
+    });
+  };
+
+  app.use(jsonApiErrorHandler);
 
   const currentDirPath = typeof __dirname !== 'undefined' ? __dirname : process.cwd();
   const isProduction = process.env.NODE_ENV === 'production' || currentDirPath.includes('dist');
@@ -1561,6 +1629,9 @@ async function createServerApp(httpServer?: http.Server) {
       res.status(404).type('text/plain').send('Not Found');
     });
   }
+
+  // Final safety error handler so no unhandled error ever emits Express default HTML 500 on API/JSON requests
+  app.use(jsonApiErrorHandler);
 
   return app;
 }
