@@ -9,8 +9,13 @@ import {
   apiRateLimiter,
   authRateLimiter,
   filterExpensesForActor,
+  filterNotificationsForActor,
+  filterServiceTicketsForActor,
+  isAssignedServiceTicket,
   requireGlobalApiAuth,
+  sanitizeAclConfigForActor,
   sanitizeEmployeesForActor,
+  sanitizeProjectsForActor,
   sanitizeSettingsForCustomer,
   scrubClientErrorMessage
 } from '../middleware/security';
@@ -161,6 +166,10 @@ export async function authenticateSessionMiddleware(req: Request, _res: Response
 
     if (pool) {
       try {
+        if (await authService.isTokenRevokedInDb(pool, token)) {
+          (req as any).authFailureReason = 'REVOKED';
+          return next();
+        }
         const val = await authService.validateSession(pool, token);
         if (val.valid && val.user) {
           (req as any).user = val.user;
@@ -177,6 +186,10 @@ export async function authenticateSessionMiddleware(req: Request, _res: Response
 
     const jwtVal = verifyToken(token);
     if (jwtVal.valid && jwtVal.payload) {
+      if (pool && (await authService.isJwtIssuedBeforePasswordChange(pool, jwtVal.payload))) {
+        (req as any).authFailureReason = 'REVOKED';
+        return next();
+      }
       const u = await dbManager.findUserByIdOrEmail(jwtVal.payload.sub || jwtVal.payload.email);
       if (u && !['DISABLED', 'INACTIVE', 'TERMINATED', 'SUSPENDED'].includes(String(u.status || 'ACTIVE').trim().toUpperCase())) {
         (req as any).user = u;
@@ -571,34 +584,82 @@ apiRouter.post('/sync/push', async (req: Request, res: Response) => {
           }
         }
       }
-    } else if (
-      [
-        'vendors', 'solar_vendors',
-        'purchase_orders', 'solar_purchase_orders',
-        'sales_invoices', 'solar_sales_invoices',
-        'payments', 'solar_payments',
-        'sales_returns', 'solar_sales_returns',
-        'purchase_returns', 'solar_purchase_returns'
-      ].includes(normalizedCollection)
-    ) {
-      const roleUpper = String(user.role || '').trim().toUpperCase();
+    } else if (normalizedCollection === 'vendors' || normalizedCollection === 'solar_vendors') {
       const isDelete = action === 'delete' || Boolean(req.body.isDelete);
+      const roleUpper = String(user.role || '').trim().toUpperCase();
       if (isDelete) {
-        const canDel = ['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT'].includes(roleUpper) ||
-          (['vendors', 'solar_vendors', 'purchase_orders', 'solar_purchase_orders'].includes(normalizedCollection) && roleUpper === 'PROJECT MANAGER');
-        if (!canDel) {
-          return res.status(403).json({
-            success: false,
-            error: 'Forbidden: Insufficient privileges to delete financial or vendor records.'
-          });
+        if (!['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT', 'PROJECT MANAGER'].includes(roleUpper)) {
+          return res.status(403).json({ success: false, error: 'Forbidden: Insufficient privileges to delete vendor records.' });
         }
       } else {
-        const allowedFinOps = ['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT', 'PROJECT MANAGER', 'SALES MANAGER', 'SALES EXECUTIVE'];
-        if (!allowedFinOps.includes(roleUpper)) {
-          return res.status(403).json({
-            success: false,
-            error: 'Forbidden: Insufficient privileges to modify financial, invoice, or procurement records.'
-          });
+        const allowed = await dbManager.hasAclPermission(user.role, ['inventory.vendors_manage', 'inventory.purchase_orders'], ['Admin', 'Super Admin', 'Accountant', 'Project Manager']);
+        if (!allowed) {
+          return res.status(403).json({ success: false, error: 'Forbidden: Insufficient privileges to modify vendor records.' });
+        }
+      }
+    } else if (normalizedCollection === 'purchase_orders' || normalizedCollection === 'solar_purchase_orders') {
+      const isDelete = action === 'delete' || Boolean(req.body.isDelete);
+      const roleUpper = String(user.role || '').trim().toUpperCase();
+      if (isDelete) {
+        if (!['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT', 'PROJECT MANAGER'].includes(roleUpper)) {
+          return res.status(403).json({ success: false, error: 'Forbidden: Insufficient privileges to delete purchase orders.' });
+        }
+      } else {
+        const allowed = await dbManager.hasAclPermission(user.role, 'inventory.purchase_orders', ['Admin', 'Super Admin', 'Accountant', 'Project Manager']);
+        if (!allowed) {
+          return res.status(403).json({ success: false, error: 'Forbidden: Insufficient privileges to modify purchase orders.' });
+        }
+      }
+    } else if (normalizedCollection === 'sales_invoices' || normalizedCollection === 'solar_sales_invoices') {
+      const isDelete = action === 'delete' || Boolean(req.body.isDelete);
+      const roleUpper = String(user.role || '').trim().toUpperCase();
+      if (isDelete) {
+        if (!['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT'].includes(roleUpper)) {
+          return res.status(403).json({ success: false, error: 'Forbidden: Insufficient privileges to delete sales invoices.' });
+        }
+      } else {
+        const allowed = await dbManager.hasAclPermission(user.role, ['finance.invoices', 'finance.view'], ['Admin', 'Super Admin', 'Accountant', 'Project Manager', 'Sales Manager', 'Sales Executive']);
+        if (!allowed) {
+          return res.status(403).json({ success: false, error: 'Forbidden: Insufficient privileges to modify sales invoices.' });
+        }
+      }
+    } else if (normalizedCollection === 'payments' || normalizedCollection === 'solar_payments') {
+      const isDelete = action === 'delete' || Boolean(req.body.isDelete);
+      const roleUpper = String(user.role || '').trim().toUpperCase();
+      if (isDelete) {
+        if (!['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT'].includes(roleUpper)) {
+          return res.status(403).json({ success: false, error: 'Forbidden: Insufficient privileges to delete payment records.' });
+        }
+      } else {
+        const allowed = await dbManager.hasAclPermission(user.role, ['finance.receipts'], ['Admin', 'Super Admin', 'Accountant', 'Project Manager']);
+        if (!allowed) {
+          return res.status(403).json({ success: false, error: 'Forbidden: Insufficient privileges to record payments.' });
+        }
+      }
+    } else if (normalizedCollection === 'sales_returns' || normalizedCollection === 'solar_sales_returns') {
+      const isDelete = action === 'delete' || Boolean(req.body.isDelete);
+      const roleUpper = String(user.role || '').trim().toUpperCase();
+      if (isDelete) {
+        if (!['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT'].includes(roleUpper)) {
+          return res.status(403).json({ success: false, error: 'Forbidden: Only Admin or Accountant can delete sales returns.' });
+        }
+      } else {
+        const allowed = await dbManager.hasAclPermission(user.role, ['finance.invoices', 'inventory.sales_returns'], ['Admin', 'Super Admin', 'Accountant', 'Project Manager', 'Sales Manager', 'Sales Executive']);
+        if (!allowed) {
+          return res.status(403).json({ success: false, error: 'Forbidden: Insufficient privileges to modify sales returns.' });
+        }
+      }
+    } else if (normalizedCollection === 'purchase_returns' || normalizedCollection === 'solar_purchase_returns') {
+      const isDelete = action === 'delete' || Boolean(req.body.isDelete);
+      const roleUpper = String(user.role || '').trim().toUpperCase();
+      if (isDelete) {
+        if (!['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT'].includes(roleUpper)) {
+          return res.status(403).json({ success: false, error: 'Forbidden: Only Admin or Accountant can delete purchase returns.' });
+        }
+      } else {
+        const allowed = await dbManager.hasAclPermission(user.role, ['finance.vendors', 'inventory.purchase_returns', 'inventory.purchase_orders'], ['Admin', 'Super Admin', 'Accountant', 'Project Manager']);
+        if (!allowed) {
+          return res.status(403).json({ success: false, error: 'Forbidden: Insufficient privileges to modify purchase returns.' });
         }
       }
     } else if (normalizedCollection === 'expenses' || normalizedCollection === 'solar_expenses') {
@@ -614,6 +675,12 @@ apiRouter.post('/sync/push', async (req: Request, res: Response) => {
         const allExpenses = await dbManager.getExpenses();
         const enforceSelfExpense = (entry: any) => {
           if (!entry || typeof entry !== 'object') return entry;
+          const reqStatusUpper = String(entry.status || '').trim().toUpperCase();
+          if (reqStatusUpper === 'APPROVED' || reqStatusUpper === 'PAID') {
+            const err: any = new Error('Forbidden: Admin, HR Manager, or Accountant authorization is required to approve or pay expenses.');
+            err.statusCode = 403;
+            throw err;
+          }
           if (entry.id) {
             const existingExp = allExpenses.find((e: any) => String(e.id || '') === String(entry.id));
             if (existingExp && filterExpensesForActor([existingExp], user).length === 0) {
@@ -621,14 +688,15 @@ apiRouter.post('/sync/push', async (req: Request, res: Response) => {
               err.statusCode = 403;
               throw err;
             }
-            if (existingExp && String(existingExp.status || '').toUpperCase() === 'PAID') {
-              const err: any = new Error('Forbidden: Disbursed expense records cannot be modified.');
+            if (existingExp && ['APPROVED', 'PAID'].includes(String(existingExp.status || '').toUpperCase())) {
+              const err: any = new Error('Forbidden: Approved or disbursed expense records cannot be modified.');
               err.statusCode = 403;
               throw err;
             }
           }
           return {
             ...entry,
+            status: reqStatusUpper === 'DRAFT' ? 'DRAFT' : 'PENDING_APPROVAL',
             employeeId: user.employeeId || user.id,
             employeeName: user.name || user.email || '',
             submittedBy: user.name || user.email || ''
@@ -663,6 +731,22 @@ apiRouter.post('/sync/push', async (req: Request, res: Response) => {
         );
         if (!canProjWrite) {
           return res.status(403).json({ success: false, error: 'Forbidden: Insufficient project modification privileges.' });
+        }
+        const checkStageApproval = async (projEntry: any) => {
+          if (!projEntry || typeof projEntry !== 'object' || !Array.isArray(projEntry.stages)) return;
+          const requestsApproval = projEntry.stages.some((st: any) => String(st?.status || '').trim().toUpperCase() === 'APPROVED');
+          if (requestsApproval) {
+            const canApprove = await dbManager.hasAclPermission(user.role, 'projects.stage_approve', ['Admin', 'Super Admin', 'Project Manager', 'Site Inspector']);
+            if (!canApprove) {
+              const err: any = new Error('Forbidden: Stage approval privilege required to approve project stages.');
+              err.statusCode = 403;
+              throw err;
+            }
+          }
+        };
+        if (effectiveItem) await checkStageApproval(effectiveItem);
+        if (Array.isArray(items)) {
+          for (const it of items) await checkStageApproval(it);
         }
       }
     } else if (normalizedCollection === 'quotations' || normalizedCollection === 'solar_quotations') {
@@ -730,6 +814,22 @@ apiRouter.post('/sync/push', async (req: Request, res: Response) => {
       const roleUpper = String(user.role || '').trim().toUpperCase();
       if ((action === 'delete' || req.body.isDelete) && !['ADMIN', 'SUPER ADMIN'].includes(roleUpper)) {
         return res.status(403).json({ success: false, error: 'Forbidden: Only Administrators can delete notifications.' });
+      }
+      const canNotifyOthers = ['ADMIN', 'SUPER ADMIN', 'PROJECT MANAGER', 'HR MANAGER', 'SERVICE MANAGER', 'ACCOUNTANT', 'SALES MANAGER'].includes(roleUpper);
+      if (!isCustomerUser(user) && !canNotifyOthers) {
+        const guardNotif = (entry: any) => {
+          if (!entry || typeof entry !== 'object') return entry;
+          const targetUid = String(entry.userId || '').trim();
+          const actorIds = new Set([user.id, user.userId, user.employeeId].filter(Boolean).map((v: any) => String(v).trim().toLowerCase()));
+          if (!targetUid || !actorIds.has(targetUid.toLowerCase()) || entry.customerId) {
+            const err: any = new Error('Forbidden: Insufficient privileges to broadcast or send notifications to other users.');
+            err.statusCode = 403;
+            throw err;
+          }
+          return entry;
+        };
+        if (effectiveItem) effectiveItem = guardNotif(effectiveItem);
+        if (Array.isArray(items)) items.forEach(guardNotif);
       }
     } else if (normalizedCollection === 'service_tickets' || normalizedCollection === 'solar_service_tickets') {
       // Service ticket authorization enforced below for both staff and customers
@@ -1090,6 +1190,10 @@ apiRouter.get(['/auth/me', '/auth/me/', '/auth/verify', '/auth/verify/'], async 
 
     // 1. Authoritative check via solar_auth_sessions table in MySQL
     if (pool) {
+      if (await authService.isTokenRevokedInDb(pool, token)) {
+        res.status(401).json({ success: false, code: 'SESSION_REVOKED', requestId, message: 'Session has been logged out or revoked.' });
+        return;
+      }
       const sessVerification = await authService.validateSession(pool, token);
       if (sessVerification.valid && sessVerification.user) {
         // Touch cookie freshness and preserve session cookie in browser
@@ -1115,6 +1219,11 @@ apiRouter.get(['/auth/me', '/auth/me/', '/auth/verify', '/auth/verify/'], async 
     const verification = verifyToken(token);
     if (!verification.valid || !verification.payload) {
       res.status(401).json({ success: false, code: 'SESSION_INVALID', requestId, message: verification.error || 'Session expired or invalid.' });
+      return;
+    }
+
+    if (pool && (await authService.isJwtIssuedBeforePasswordChange(pool, verification.payload))) {
+      res.status(401).json({ success: false, code: 'SESSION_REVOKED', requestId, message: 'Session invalidated after password change. Please log in again.' });
       return;
     }
 
@@ -1160,6 +1269,7 @@ apiRouter.post(['/auth/logout', '/auth/logout/'], async (req: Request, res: Resp
     }
     const pool = dbManager.getPool();
     if (token && pool) {
+      await authService.revokeTokenInDb(pool, token).catch(() => {});
       await authService.destroySession(pool, token).catch(() => {});
     }
     authService.clearSessionCookie(res, req);
@@ -1728,6 +1838,13 @@ apiRouter.get(['/projects', '/projects/'], async (req: Request, res: Response) =
     if (isCustomerUser(actor)) {
       const scope = await getCustomerScopeContextNode(actor);
       projects = projects.filter((p: any) => recordMatchesCustomerScopeNode(p, scope));
+    } else {
+      const canViewFin = await dbManager.hasAclPermission(
+        actor.role,
+        ['finance.view', 'projects.edit_specs', 'projects.create', 'crm.customers.view'],
+        ['Admin', 'Super Admin', 'Project Manager', 'Accountant', 'Sales Manager', 'Sales Executive']
+      );
+      projects = sanitizeProjectsForActor(projects, canViewFin, false);
     }
     res.json({ success: true, count: projects.length, data: projects });
   } catch (err: any) {
@@ -1748,10 +1865,16 @@ apiRouter.get(['/projects/search', '/projects/search/'], async (req: Request, re
     const page = req.query.page !== undefined ? Number(req.query.page) : 1;
     const limit = req.query.limit !== undefined ? Number(req.query.limit) : 20;
     const result = await dbManager.searchProjects({ q, page, limit });
+    const canViewFin = await dbManager.hasAclPermission(
+      actor.role,
+      ['finance.view', 'projects.edit_specs', 'projects.create', 'crm.customers.view'],
+      ['Admin', 'Super Admin', 'Project Manager', 'Accountant', 'Sales Manager', 'Sales Executive']
+    );
+    const data = sanitizeProjectsForActor(result.data, canViewFin, false);
     res.json({
       success: true,
-      count: result.data.length,
-      data: result.data,
+      count: data.length,
+      data,
       pagination: result.pagination
     });
   } catch (err: any) {
@@ -1766,7 +1889,7 @@ apiRouter.get(['/projects/:id', '/projects/:id/'], async (req: Request, res: Res
       return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
     }
     const { id } = req.params;
-    const proj = await dbManager.getProjectById(id);
+    let proj = await dbManager.getProjectById(id);
     if (!proj) {
       return res.status(404).json({ success: false, error: `Project "${id}" not found.` });
     }
@@ -1775,6 +1898,13 @@ apiRouter.get(['/projects/:id', '/projects/:id/'], async (req: Request, res: Res
       if (!recordMatchesCustomerScopeNode(proj, scope)) {
         return res.status(403).json({ success: false, error: 'Forbidden: You do not have permission to view this project.' });
       }
+    } else {
+      const canViewFin = await dbManager.hasAclPermission(
+        actor.role,
+        ['finance.view', 'projects.edit_specs', 'projects.create', 'crm.customers.view'],
+        ['Admin', 'Super Admin', 'Project Manager', 'Accountant', 'Sales Manager', 'Sales Executive']
+      );
+      proj = sanitizeProjectsForActor([proj], canViewFin, false)[0];
     }
     res.json({ success: true, data: proj });
   } catch (err: any) {
@@ -1962,7 +2092,7 @@ apiRouter.delete(['/projects/:id', '/projects/:id/'], async (req: Request, res: 
   }
 });
 
-// Dedicated Project Stage Update API (Protected: Read-only for Customers; Editable by Admins & Staff)
+// Dedicated Project Stage Update API (Protected: Read-only for Customers; Stage ACL for Staff)
 apiRouter.put(['/projects/:id/stages/:stageKey', '/projects/:id/stages/:stageKey/'], async (req: Request, res: Response) => {
   try {
     const user = (req as any).user;
@@ -1975,9 +2105,23 @@ apiRouter.put(['/projects/:id/stages/:stageKey', '/projects/:id/stages/:stageKey
         error: 'Forbidden: Customers have read-only access to project stages and progress.'
       });
     }
+    const canEditStage = await dbManager.hasAclPermission(
+      user.role,
+      ['projects.stage_checklist', 'projects.stage_approve', 'projects.edit_specs', 'projects.assign_team'],
+      ['Admin', 'Super Admin', 'Project Manager', 'Sales Manager', 'Site Survey Engineer', 'Site Inspector', 'Civil Team', 'Structure Team', 'Installation Team', 'Electrical Team', 'Technician']
+    );
+    if (!canEditStage) {
+      return res.status(403).json({ success: false, error: 'Forbidden: Insufficient privileges to update project stages.' });
+    }
 
     const { id: projectId, stageKey } = req.params;
     const updates = req.body || {};
+    if (String(updates?.status || '').trim().toUpperCase() === 'APPROVED') {
+      const canApproveStage = await dbManager.hasAclPermission(user.role, 'projects.stage_approve', ['Admin', 'Super Admin', 'Project Manager', 'Site Inspector']);
+      if (!canApproveStage) {
+        return res.status(403).json({ success: false, error: 'Forbidden: Stage approval privilege required to approve project stages.' });
+      }
+    }
     const updated = await dbManager.updateStageInProject(
       projectId,
       stageKey,
@@ -2007,9 +2151,23 @@ apiRouter.patch(['/projects/:id/stages/:stageKey', '/projects/:id/stages/:stageK
         error: 'Forbidden: Customers have read-only access to project stages and progress.'
       });
     }
+    const canEditStage = await dbManager.hasAclPermission(
+      user.role,
+      ['projects.stage_checklist', 'projects.stage_approve', 'projects.edit_specs', 'projects.assign_team'],
+      ['Admin', 'Super Admin', 'Project Manager', 'Sales Manager', 'Site Survey Engineer', 'Site Inspector', 'Civil Team', 'Structure Team', 'Installation Team', 'Electrical Team', 'Technician']
+    );
+    if (!canEditStage) {
+      return res.status(403).json({ success: false, error: 'Forbidden: Insufficient privileges to update project stages.' });
+    }
 
     const { id: projectId, stageKey } = req.params;
     const updates = req.body || {};
+    if (String(updates?.status || '').trim().toUpperCase() === 'APPROVED') {
+      const canApproveStage = await dbManager.hasAclPermission(user.role, 'projects.stage_approve', ['Admin', 'Super Admin', 'Project Manager', 'Site Inspector']);
+      if (!canApproveStage) {
+        return res.status(403).json({ success: false, error: 'Forbidden: Stage approval privilege required to approve project stages.' });
+      }
+    }
     const updated = await dbManager.updateStageInProject(
       projectId,
       stageKey,
@@ -2116,6 +2274,14 @@ apiRouter.post(['/projects/:id/stages/:stageKey/photos', '/projects/:id/stages/:
     if (isCustomerUser(actor)) {
       return res.status(403).json({ success: false, error: 'Forbidden: Customers have read-only access to project stages and photos.' });
     }
+    const canUploadStagePhoto = await dbManager.hasAclPermission(
+      actor.role,
+      ['projects.stage_photos', 'projects.stage_checklist', 'projects.edit_specs'],
+      ['Admin', 'Super Admin', 'Project Manager', 'Sales Manager', 'Site Survey Engineer', 'Site Inspector', 'Civil Team', 'Structure Team', 'Installation Team', 'Electrical Team', 'Technician']
+    );
+    if (!canUploadStagePhoto) {
+      return res.status(403).json({ success: false, error: 'Forbidden: Insufficient privileges to upload project stage photos.' });
+    }
 
     const { id: projectId, stageKey } = req.params;
     const { fileName, fileData, photoData, caption, gpsCoordinates } = req.body || {};
@@ -2179,6 +2345,14 @@ apiRouter.delete(['/projects/:id/stages/:stageKey/photos/:photoId', '/projects/:
     if (!actor) return res.status(401).json({ success: false, error: 'Authentication required.' });
     if (isCustomerUser(actor)) {
       return res.status(403).json({ success: false, error: 'Forbidden: Customers have read-only access to project stages and photos.' });
+    }
+    const canDelStagePhoto = await dbManager.hasAclPermission(
+      actor.role,
+      ['projects.stage_photos', 'projects.stage_checklist', 'projects.edit_specs'],
+      ['Admin', 'Super Admin', 'Project Manager', 'Sales Manager', 'Site Survey Engineer', 'Site Inspector', 'Civil Team', 'Structure Team', 'Installation Team', 'Electrical Team', 'Technician']
+    );
+    if (!canDelStagePhoto) {
+      return res.status(403).json({ success: false, error: 'Forbidden: Insufficient privileges to delete project stage photos.' });
     }
     const { id: projectId, stageKey, photoId } = req.params;
     const result = await dbManager.removeStagePhotoFromProject(projectId, stageKey, photoId);
@@ -2255,6 +2429,14 @@ apiRouter.put(['/projects/:id/progress', '/projects/:id/progress/'], async (req:
         success: false,
         error: 'Forbidden: Customers have read-only access to project stages and progress.'
       });
+    }
+    const canEditProg = await dbManager.hasAclPermission(
+      user.role,
+      ['projects.stage_checklist', 'projects.stage_approve', 'projects.edit_specs'],
+      ['Admin', 'Super Admin', 'Project Manager', 'Sales Manager', 'Site Survey Engineer', 'Site Inspector', 'Civil Team', 'Structure Team', 'Installation Team', 'Electrical Team', 'Technician']
+    );
+    if (!canEditProg) {
+      return res.status(403).json({ success: false, error: 'Forbidden: Insufficient privileges to update project progress.' });
     }
 
     const { id: projectId } = req.params;
@@ -3365,8 +3547,8 @@ apiRouter.get('/vendors', async (req: Request, res: Response) => {
     if (!user) {
       return res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
     }
-    if (isCustomerUser(user)) {
-      return res.status(403).json({ success: false, message: 'Forbidden: Customer accounts cannot access vendor records.' });
+    if (isCustomerUser(user) || !(await dbManager.hasAclPermission(user.role, ['inventory.vendors_manage', 'inventory.purchase_orders', 'finance.vendors', 'finance.view'], ['Admin', 'Super Admin', 'Accountant', 'Project Manager', 'Sales Manager']))) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Insufficient permissions to view vendor records.' });
     }
     const items = await dbManager.getVendors();
     res.json({ success: true, count: items.length, data: items });
@@ -3381,8 +3563,8 @@ apiRouter.get(['/vendors/search', '/vendors/search/'], async (req: Request, res:
     if (!user) {
       return res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
     }
-    if (isCustomerUser(user)) {
-      return res.status(403).json({ success: false, message: 'Forbidden: Customer accounts cannot access vendor records.' });
+    if (isCustomerUser(user) || !(await dbManager.hasAclPermission(user.role, ['inventory.vendors_manage', 'inventory.purchase_orders', 'finance.vendors', 'finance.view'], ['Admin', 'Super Admin', 'Accountant', 'Project Manager', 'Sales Manager']))) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Insufficient permissions to search vendor records.' });
     }
     const q = typeof req.query.q === 'string' ? req.query.q : '';
     const page = Number(req.query.page || 1);
@@ -3481,8 +3663,8 @@ apiRouter.get(['/purchase-orders', '/purchase-orders/'], async (req: Request, re
     if (!actor) {
       return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
     }
-    if (isCustomerUser(actor)) {
-      return res.status(403).json({ success: false, error: 'Forbidden: Customers cannot access purchase orders.' });
+    if (isCustomerUser(actor) || !(await dbManager.hasAclPermission(actor.role, ['inventory.purchase_orders', 'finance.vendors', 'finance.view'], ['Admin', 'Super Admin', 'Accountant', 'Project Manager', 'Sales Manager']))) {
+      return res.status(403).json({ success: false, error: 'Forbidden: Insufficient permissions to view purchase orders.' });
     }
     const isPaginated =
       req.query.page !== undefined ||
@@ -3645,8 +3827,8 @@ apiRouter.get('/uploads/purchase-bills/:poId/:filename', async (req: Request, re
   try {
     const actor = (req as any).user;
     if (!actor) return res.status(401).json({ success: false, error: 'Authentication required.' });
-    if (isCustomerUser(actor)) {
-      return res.status(403).json({ success: false, error: 'Forbidden: Customers cannot access vendor purchase bills.' });
+    if (isCustomerUser(actor) || !(await dbManager.hasAclPermission(actor.role, ['inventory.purchase_orders', 'finance.vendors', 'finance.view'], ['Admin', 'Super Admin', 'Accountant', 'Project Manager', 'Sales Manager']))) {
+      return res.status(403).json({ success: false, error: 'Forbidden: Insufficient permissions to access vendor purchase bills.' });
     }
 
     const { poId, filename } = req.params;
@@ -3769,8 +3951,8 @@ apiRouter.get('/sales-invoices/bom-lookup', async (req: Request, res: Response) 
     if (!actor) {
       return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
     }
-    if (isCustomerUser(actor)) {
-      return res.status(403).json({ success: false, error: 'Forbidden: Customers cannot access internal BOM lookup.' });
+    if (isCustomerUser(actor) || !(await dbManager.hasAclPermission(actor.role, ['finance.invoices', 'finance.view', 'inventory.bom_edit', 'inventory.bom_manage'], ['Admin', 'Super Admin', 'Accountant', 'Project Manager', 'Sales Manager', 'Sales Executive']))) {
+      return res.status(403).json({ success: false, error: 'Forbidden: Insufficient permissions to look up customer BOM invoices.' });
     }
     const result = await dbManager.resolveCustomerInvoiceBom({
       customerId: typeof req.query.customerId === 'string' ? req.query.customerId : '',
@@ -3792,6 +3974,18 @@ apiRouter.get('/sales-invoices', async (req: Request, res: Response) => {
       return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
     }
 
+    const isCust = isCustomerUser(actor);
+    if (!isCust) {
+      const canViewInv = await dbManager.hasAclPermission(
+        actor.role,
+        ['finance.invoices', 'finance.view', 'finance.reports', 'inventory.sales_returns'],
+        ['Admin', 'Super Admin', 'Accountant', 'Project Manager', 'Sales Manager', 'Sales Executive']
+      );
+      if (!canViewInv) {
+        return res.status(403).json({ success: false, error: 'Forbidden: Insufficient permissions to view sales invoices.' });
+      }
+    }
+
     const isPaginated =
       req.query.page !== undefined ||
       req.query.limit !== undefined ||
@@ -3801,7 +3995,7 @@ apiRouter.get('/sales-invoices', async (req: Request, res: Response) => {
       req.query.q !== undefined;
 
     if (isPaginated) {
-      if (isCustomerUser(actor)) {
+      if (isCust) {
         return res.status(403).json({ success: false, error: 'Forbidden: Customers cannot access internal sales invoice search.' });
       }
       const result = await dbManager.getSalesInvoicesPaginated({
@@ -3820,7 +4014,7 @@ apiRouter.get('/sales-invoices', async (req: Request, res: Response) => {
     }
 
     let items = await dbManager.getSalesInvoices();
-    if (isCustomerUser(actor)) {
+    if (isCust) {
       const scope = await getCustomerScopeContextNode(actor);
       items = items.filter((inv: any) => recordMatchesCustomerScopeNode(inv, scope));
     }
@@ -4087,8 +4281,8 @@ apiRouter.get('/warehouses', async (req: Request, res: Response) => {
     if (!user) {
       return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
     }
-    if (isCustomerUser(user)) {
-      return res.status(403).json({ success: false, error: 'Forbidden: Customer accounts cannot access internal warehouse records.' });
+    if (isCustomerUser(user) || !(await dbManager.hasAclPermission(user.role, ['inventory.products_manage', 'inventory.purchase_orders', 'inventory.bom_manage', 'inventory.view', 'projects.stage_checklist'], ['Admin', 'Super Admin', 'Project Manager', 'Accountant', 'Sales Manager', 'Site Inspector']))) {
+      return res.status(403).json({ success: false, error: 'Forbidden: Insufficient permissions to access warehouse records.' });
     }
     const items = await dbManager.getWarehouses();
     res.json({ success: true, count: items.length, data: items });
@@ -4135,7 +4329,9 @@ apiRouter.get('/stock-movements', async (req: Request, res: Response) => {
   try {
     const user = (req as any).user;
     if (!user) return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
-    if (isCustomerUser(user)) return res.status(403).json({ success: false, error: 'Forbidden: Customer accounts cannot access internal stock movements.' });
+    if (isCustomerUser(user) || !(await dbManager.hasAclPermission(user.role, ['inventory.products_manage', 'inventory.purchase_orders', 'inventory.bom_manage', 'inventory.view', 'projects.stage_checklist'], ['Admin', 'Super Admin', 'Project Manager', 'Accountant', 'Sales Manager', 'Site Inspector']))) {
+      return res.status(403).json({ success: false, error: 'Forbidden: Insufficient permissions to access stock movements.' });
+    }
     const items = await dbManager.getStockMovements();
     res.json({ success: true, count: items.length, data: items });
   } catch (err: any) {
@@ -4163,7 +4359,9 @@ apiRouter.get('/stock-audits', async (req: Request, res: Response) => {
   try {
     const user = (req as any).user;
     if (!user) return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
-    if (isCustomerUser(user)) return res.status(403).json({ success: false, error: 'Forbidden: Customer accounts cannot access internal stock audits.' });
+    if (isCustomerUser(user) || !(await dbManager.hasAclPermission(user.role, ['inventory.products_manage', 'inventory.purchase_orders', 'inventory.bom_manage', 'finance.audit'], ['Admin', 'Super Admin', 'Project Manager', 'Accountant']))) {
+      return res.status(403).json({ success: false, error: 'Forbidden: Insufficient permissions to access stock audits.' });
+    }
     const items = await dbManager.getStockAudits();
     res.json({ success: true, count: items.length, data: items });
   } catch (err: any) {
@@ -4203,8 +4401,12 @@ apiRouter.get('/quotations', async (req: Request, res: Response) => {
   try {
     const actor = (req as any).user;
     if (!actor) return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
+    const isCust = isCustomerUser(actor);
+    if (!isCust && !(await dbManager.hasAclPermission(actor.role, ['crm.quotations.view', 'crm.quotations.create', 'crm.quotations.approve', 'crm.customers.view', 'finance.view', 'finance.invoices'], ['Admin', 'Super Admin', 'Sales Manager', 'Sales Executive', 'Project Manager', 'Accountant']))) {
+      return res.status(403).json({ success: false, error: 'Forbidden: Insufficient permissions to view quotations.' });
+    }
     let items = await dbManager.getQuotations();
-    if (isCustomerUser(actor)) {
+    if (isCust) {
       const scope = await getCustomerScopeContextNode(actor);
       items = items.filter((q: any) => recordMatchesCustomerScopeNode(q, scope));
     }
@@ -4263,8 +4465,12 @@ apiRouter.get('/surveys', async (req: Request, res: Response) => {
   try {
     const actor = (req as any).user;
     if (!actor) return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
+    const isCust = isCustomerUser(actor);
+    if (!isCust && !(await dbManager.hasAclPermission(actor.role, ['survey.submit', 'survey.approve', 'survey.view', 'projects.create', 'projects.edit_specs'], ['Admin', 'Super Admin', 'Project Manager', 'Sales Manager', 'Sales Executive', 'Site Survey Engineer', 'Site Inspector']))) {
+      return res.status(403).json({ success: false, error: 'Forbidden: Insufficient permissions to view site surveys.' });
+    }
     let items = await dbManager.getSurveys();
-    if (isCustomerUser(actor)) {
+    if (isCust) {
       const scope = await getCustomerScopeContextNode(actor);
       items = items.filter((s: any) => recordMatchesCustomerScopeNode(s, scope));
     }
@@ -4419,12 +4625,17 @@ apiRouter.post('/expenses', async (req: Request, res: Response) => {
     if (isCustomerUser(actor)) return res.status(403).json({ success: false, error: 'Forbidden: Customer accounts cannot submit internal expenses.' });
     const roleUpper = String(actor.role || '').trim().toUpperCase();
     const isFinancePriv = ['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT', 'HR MANAGER'].includes(roleUpper);
+    const reqStatusUpper = String(req.body?.status || '').trim().toUpperCase();
+    if (!isFinancePriv && (reqStatusUpper === 'APPROVED' || reqStatusUpper === 'PAID')) {
+      return res.status(403).json({ success: false, error: 'Forbidden: Admin, HR Manager, or Accountant authorization is required to approve or pay expenses.' });
+    }
     const ex = {
       ...req.body,
       id: req.body?.id || `exp-${Date.now()}`,
       ...(isFinancePriv
         ? {}
         : {
+            status: reqStatusUpper === 'DRAFT' ? 'DRAFT' : 'PENDING_APPROVAL',
             employeeId: actor.employeeId || actor.id,
             employeeName: actor.name || actor.email || '',
             submittedBy: actor.name || actor.email || ''
@@ -4444,17 +4655,25 @@ apiRouter.put('/expenses/:id', async (req: Request, res: Response) => {
     if (isCustomerUser(actor)) return res.status(403).json({ success: false, error: 'Forbidden: Customer accounts cannot update internal expenses.' });
     const roleUpper = String(actor.role || '').trim().toUpperCase();
     const isFinancePriv = ['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT', 'HR MANAGER'].includes(roleUpper);
+    const reqStatusUpper = String(req.body?.status || '').trim().toUpperCase();
+    if (!isFinancePriv && (reqStatusUpper === 'APPROVED' || reqStatusUpper === 'PAID')) {
+      return res.status(403).json({ success: false, error: 'Forbidden: Admin, HR Manager, or Accountant authorization is required to approve or pay expenses.' });
+    }
     if (!isFinancePriv) {
       const allExpenses = await dbManager.getExpenses();
       const target = allExpenses.find((e: any) => String(e.id || '') === String(req.params.id));
       if (target && filterExpensesForActor([target], actor).length === 0) {
         return res.status(403).json({ success: false, error: 'Forbidden: You can only edit your own expense claims.' });
       }
-      if (target && String(target.status || '').toUpperCase() === 'PAID') {
-        return res.status(403).json({ success: false, error: 'Forbidden: Disbursed expenses cannot be modified.' });
+      if (target && ['APPROVED', 'PAID'].includes(String(target.status || '').toUpperCase())) {
+        return res.status(403).json({ success: false, error: 'Forbidden: Approved or disbursed expenses cannot be modified.' });
       }
     }
-    const ex = { ...(req.body || {}), id: req.params.id };
+    const ex = {
+      ...(req.body || {}),
+      id: req.params.id,
+      ...(isFinancePriv ? {} : { status: reqStatusUpper === 'DRAFT' ? 'DRAFT' : 'PENDING_APPROVAL' })
+    };
     const saved = await dbManager.saveExpense(ex);
     res.json({ success: true, data: saved });
   } catch (err: any) {
@@ -4517,6 +4736,13 @@ apiRouter.get('/service-tickets', async (req: Request, res: Response) => {
     if (isCustomerUser(user)) {
       const scope = await getCustomerScopeContextNode(user);
       items = items.filter((t: any) => recordMatchesCustomerScopeNode(t, scope));
+    } else {
+      const hasGlobalServiceView = await dbManager.hasAclPermission(
+        user.role,
+        ['service.view', 'service.amc_manage', 'service.manage'],
+        ['Admin', 'Super Admin', 'Service Manager', 'Project Manager']
+      );
+      items = filterServiceTicketsForActor(items, user, hasGlobalServiceView);
     }
     res.json({ success: true, count: items.length, data: items });
   } catch (err: any) {
@@ -4538,6 +4764,15 @@ apiRouter.get(['/service-tickets/:id/details', '/service-tickets/:id'], async (r
       const scope = await getCustomerScopeContextNode(user);
       if (!recordMatchesCustomerScopeNode(details, scope)) {
         return res.status(403).json({ success: false, message: 'Access denied: You can only view your own service tickets.' });
+      }
+    } else {
+      const hasGlobalServiceView = await dbManager.hasAclPermission(
+        user.role,
+        ['service.view', 'service.amc_manage', 'service.manage'],
+        ['Admin', 'Super Admin', 'Service Manager', 'Project Manager']
+      );
+      if (!hasGlobalServiceView && !isAssignedServiceTicket(details, user)) {
+        return res.status(403).json({ success: false, message: 'Access denied: You can only view service tickets assigned to you.' });
       }
     }
     res.json({ success: true, data: details });
@@ -4684,8 +4919,12 @@ apiRouter.get('/amc-contracts', async (req: Request, res: Response) => {
   try {
     const actor = (req as any).user;
     if (!actor) return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
+    const isCust = isCustomerUser(actor);
+    if (!isCust && !(await dbManager.hasAclPermission(actor.role, ['service.amc_manage', 'service.view', 'crm.customers.view', 'finance.view'], ['Admin', 'Super Admin', 'Service Manager', 'Accountant', 'Sales Manager', 'Project Manager']))) {
+      return res.status(403).json({ success: false, error: 'Forbidden: Insufficient permissions to view AMC contracts.' });
+    }
     let items = await dbManager.getAMCContracts();
-    if (isCustomerUser(actor)) {
+    if (isCust) {
       const scope = await getCustomerScopeContextNode(actor);
       items = items.filter((a: any) => recordMatchesCustomerScopeNode(a, scope));
     }
@@ -4755,6 +4994,8 @@ apiRouter.get('/notifications', async (req: Request, res: Response) => {
         if (scope.userId && uid === scope.userId) return true;
         return recordMatchesCustomerScopeNode(n, scope);
       });
+    } else {
+      items = filterNotificationsForActor(items, actor);
     }
     res.json({ success: true, count: items.length, data: items });
   } catch (err: any) {
@@ -4767,6 +5008,15 @@ apiRouter.post('/notifications', async (req: Request, res: Response) => {
     const actor = (req as any).user;
     if (!actor) return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
     if (isCustomerUser(actor)) return res.status(403).json({ success: false, error: 'Forbidden: Customers cannot broadcast notifications.' });
+    const roleUpper = String(actor.role || '').trim().toUpperCase();
+    const canBroadcastOrTargetOthers = ['ADMIN', 'SUPER ADMIN', 'PROJECT MANAGER', 'HR MANAGER', 'SERVICE MANAGER', 'ACCOUNTANT', 'SALES MANAGER'].includes(roleUpper);
+    if (!canBroadcastOrTargetOthers) {
+      const targetUid = String(req.body?.userId || '').trim().toLowerCase();
+      const actorIds = new Set([actor.id, actor.userId, actor.employeeId].filter(Boolean).map((v: any) => String(v).trim().toLowerCase()));
+      if (!targetUid || !actorIds.has(targetUid) || req.body?.customerId) {
+        return res.status(403).json({ success: false, error: 'Forbidden: Insufficient privileges to broadcast or send notifications to other users.' });
+      }
+    }
     const n = { ...req.body, id: req.body.id || `notif-${Date.now()}` };
     const saved = await dbManager.saveNotification(n);
     res.status(201).json({ success: true, data: saved });
@@ -4789,6 +5039,8 @@ apiRouter.put('/notifications/:id/read', async (req: Request, res: Response) => 
         if (!owns) {
           return res.status(403).json({ success: false, error: 'Forbidden: Cannot modify another user notification.' });
         }
+      } else if (filterNotificationsForActor([target], actor).length === 0) {
+        return res.status(403).json({ success: false, error: 'Forbidden: Cannot modify another user notification.' });
       }
       target.isRead = true;
       await dbManager.saveNotification(target);
@@ -4804,12 +5056,15 @@ apiRouter.put('/notifications/mark-all-read', async (req: Request, res: Response
     const actor = (req as any).user;
     if (!actor) return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
     const items = await dbManager.getNotifications();
-    const scope = isCustomerUser(actor) ? await getCustomerScopeContextNode(actor) : null;
+    const isCust = isCustomerUser(actor);
+    const scope = isCust ? await getCustomerScopeContextNode(actor) : null;
     for (const n of items) {
       if (scope) {
         const uid = String(n?.userId || '').trim();
         const owns = (scope.userId && uid === scope.userId) || recordMatchesCustomerScopeNode(n, scope);
         if (!owns) continue;
+      } else if (filterNotificationsForActor([n], actor).length === 0) {
+        continue;
       }
       if (!n.isRead) {
         n.isRead = true;
@@ -5004,8 +5259,8 @@ apiRouter.get('/email/status', async (req: Request, res: Response) => {
     if (!user) {
       return res.status(401).json({ success: false, message: 'Authentication required.' });
     }
-    if (isCustomerUser(user)) {
-      return res.status(403).json({ success: false, message: 'Access denied for customer accounts.' });
+    if (isCustomerUser(user) || !(await dbManager.hasAclPermission(user.role, ['crm.quotations.create', 'finance.invoices', 'finance.receipts', 'settings.manage'], ['Admin', 'Super Admin', 'Sales Manager', 'Sales Executive', 'Project Manager', 'Accountant', 'Service Manager', 'HR Manager']))) {
+      return res.status(403).json({ success: false, message: 'Access denied: Insufficient privileges to inspect email configuration status.' });
     }
     const sanitized = await dbManager.getSanitizedEmailSettings();
     res.json({
@@ -5029,8 +5284,8 @@ apiRouter.post('/email/send', async (req: Request, res: Response) => {
     if (!user) {
       return res.status(401).json({ success: false, message: 'Authentication required to send emails.' });
     }
-    if (isCustomerUser(user)) {
-      return res.status(403).json({ success: false, message: 'Access denied: Customer portal accounts cannot send ERP emails.' });
+    if (isCustomerUser(user) || !(await dbManager.hasAclPermission(user.role, ['crm.quotations.create', 'finance.invoices', 'finance.receipts', 'settings.manage'], ['Admin', 'Super Admin', 'Sales Manager', 'Sales Executive', 'Project Manager', 'Accountant', 'Service Manager', 'HR Manager']))) {
+      return res.status(403).json({ success: false, message: 'Access denied: Insufficient privileges to send ERP emails.' });
     }
 
     const row = await dbManager.getEmailSettingsInternal();
@@ -5072,7 +5327,7 @@ apiRouter.get('/acl/config', async (req: Request, res: Response) => {
       return res.status(403).json({ success: false, error: 'Forbidden: Customer accounts cannot access internal role permissions.' });
     }
     const cfg = await dbManager.getAclConfig();
-    res.json({ success: true, data: cfg });
+    res.json({ success: true, data: sanitizeAclConfigForActor(cfg, actor) });
   } catch (err: any) {
     sendApiError(res, err, 'Failed to fetch ACL config');
   }
@@ -5510,9 +5765,11 @@ apiRouter.post('/accounting/creditors', requireFinanceViewer, async (req: Reques
 });
 
 // Expenses & Reimbursements Workflow
-apiRouter.get('/accounting/expenses', requireFinanceViewer, async (_req: Request, res: Response) => {
+apiRouter.get('/accounting/expenses', requireFinanceViewer, async (req: Request, res: Response) => {
   try {
-    const items = await dbManager.getExpenses();
+    const actor = (req as any).user;
+    const rawItems = await dbManager.getExpenses();
+    const items = filterExpensesForActor(rawItems, actor);
     res.json({ success: true, count: items.length, data: items });
   } catch (err: any) {
     sendApiError(res, err, 'Failed to load expenses');
@@ -5948,6 +6205,14 @@ apiRouter.get('/uploads/expense-claims/:claimId/:filename', async (req: Request,
   } catch (err: any) {
     sendApiError(res, err, 'Failed to stream expense attachment');
   }
+});
+
+// Fail-closed catch-all for any unrecognized /api/uploads/* paths
+apiRouter.all(['/uploads', '/uploads/*'], (_req: Request, res: Response) => {
+  res.status(403).json({
+    success: false,
+    error: 'Forbidden: Direct access to upload directories is denied.'
+  });
 });
 
 // Explicit JSON 404 for unknown /api/accounting/* endpoints so sub-route typos fail deterministically

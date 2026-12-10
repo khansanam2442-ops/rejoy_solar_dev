@@ -4203,11 +4203,31 @@ class AccountingService {
         );
       }
 
+      const actorRoleUpper = String(actor?.role || '').trim().toUpperCase();
+      const actorName = String(actor?.name || actor?.email || 'Admin').trim();
+      const isPrivilegedApprover = ['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT', 'HR MANAGER'].includes(actorRoleUpper);
+
+      let callerClaimProfile: { employeeId: string; employeeName: string; aliasIds: string[] } | null = null;
+      if (!isPrivilegedApprover) {
+        callerClaimProfile = await this.resolveEmployeeProfileForClaim(conn, actor);
+        if (existing) {
+          const expEmpId = String(existing.employee_id || '').trim();
+          if (!expEmpId || !callerClaimProfile.aliasIds.includes(expEmpId)) {
+            throw createHttpError('Forbidden: You can only modify your own expense claims.', 403);
+          }
+          if (['APPROVED', 'PAID'].includes(String(existing.status || '').toUpperCase())) {
+            throw createHttpError('Forbidden: Approved or paid expense claims cannot be modified.', 403);
+          }
+        }
+        const reqStatusUpper = String(data.status || '').trim().toUpperCase();
+        if (Boolean(data.markAsPaid) || reqStatusUpper === 'APPROVED' || reqStatusUpper === 'PAID') {
+          throw createHttpError('Access denied: Admin, HR Manager, or Accountant authorization is required to approve or pay expenses.', 403);
+        }
+      }
+
       const wasPaidOrPosted = Boolean(existing && (existing.status === 'PAID' || existing.journal_entry_id));
       const requestedMarkAsPaid = Boolean(data.markAsPaid) || String(data.status || '').trim().toUpperCase() === 'PAID';
       const shouldPayNow = wasPaidOrPosted || requestedMarkAsPaid;
-      const actorRoleUpper = String(actor?.role || '').trim().toUpperCase();
-      const actorName = String(actor?.name || actor?.email || 'Admin').trim();
 
       if (shouldPayNow && !['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT'].includes(actorRoleUpper)) {
         throw createHttpError(
@@ -4292,7 +4312,13 @@ class AccountingService {
       const rawEmployeeId = String(data.employeeId || '').trim();
       let resolvedEmployeeId = rawEmployeeId;
       let employeeName = String(data.employeeName || '').trim();
-      if (rawEmployeeId) {
+      if (!isPrivilegedApprover && callerClaimProfile) {
+        if (rawEmployeeId && !callerClaimProfile.aliasIds.includes(rawEmployeeId)) {
+          throw createHttpError('Forbidden: You can only submit or edit expense claims for your own employee profile.', 403);
+        }
+        resolvedEmployeeId = callerClaimProfile.employeeId;
+        employeeName = callerClaimProfile.employeeName || employeeName;
+      } else if (rawEmployeeId) {
         try {
           const resolvedEmp = await this.resolveEmployeeProfileForClaim(conn, actor, rawEmployeeId);
           resolvedEmployeeId = resolvedEmp.employeeId;
@@ -4488,7 +4514,10 @@ class AccountingService {
 
       const needsApproval = Boolean(settings.require_expense_approval) && amount >= Number(settings.approval_threshold || 0);
       let status = shouldPayNow ? 'PAID' : (data.status && data.status !== 'PAID' ? data.status : '');
-      if (!status || (existing && existing.status === 'REJECTED' && !shouldPayNow)) {
+      if (!isPrivilegedApprover) {
+        const requestedUpper = String(data.status || '').trim().toUpperCase();
+        status = requestedUpper === 'DRAFT' ? 'DRAFT' : 'PENDING_APPROVAL';
+      } else if (!status || (existing && existing.status === 'REJECTED' && !shouldPayNow)) {
         status = (customRequireApproval || needsApproval) ? 'PENDING_APPROVAL' : 'APPROVED';
       }
 

@@ -12,6 +12,7 @@ export interface AuthTokenPayload {
   email: string;
   role: string;
   name?: string;
+  jti?: string;
   iat: number; // issued at (timestamp in seconds)
   exp: number; // expires at (timestamp in seconds)
 }
@@ -43,6 +44,7 @@ export function generateToken(user: { id: string; email: string; role: string; n
     email: (user.email || '').toLowerCase().trim(),
     role: user.role || 'Admin',
     name: user.name,
+    jti: crypto.randomBytes(12).toString('hex'),
     iat: now,
     exp: now + TOKEN_EXPIRY_SECONDS
   };
@@ -62,8 +64,9 @@ export function generateToken(user: { id: string; email: string; role: string; n
 
 const revokedTokenExpiries = new Map<string, number>();
 
-function hashTokenForRevocation(token: string): string {
-  return crypto.createHash('sha256').update(token).digest('hex');
+export function hashTokenForRevocation(token: string): string {
+  const clean = token.startsWith('Bearer ') ? token.slice(7).trim() : token.trim();
+  return crypto.createHash('sha256').update(clean).digest('hex');
 }
 
 function pruneRevokedTokens(nowMs = Date.now()): void {

@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import mysql from 'mysql2/promise';
 import { Request, Response } from 'express';
+import { hashTokenForRevocation } from './tokenService';
 
 export type AccountType = 'ADMIN' | 'EMPLOYEE' | 'CUSTOMER';
 
@@ -121,7 +122,17 @@ export class AuthService {
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
 
-      console.log('[Auth Service] Centralized auth tables verified (solar_auth_credentials, solar_auth_sessions).');
+      // 3. Create durable token revocation blacklist table (persists across server restarts/workers)
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS \`solar_revoked_tokens\` (
+          \`token_hash\` CHAR(64) PRIMARY KEY,
+          \`expires_at\` DATETIME NOT NULL,
+          \`revoked_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          INDEX \`idx_revoked_expires\` (\`expires_at\`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+      `);
+
+      console.log('[Auth Service] Centralized auth tables verified (solar_auth_credentials, solar_auth_sessions, solar_revoked_tokens).');
 
       // 3. Migrate and synchronize existing accounts into solar_auth_credentials
       await this.migrateExistingAccounts(pool);
@@ -658,11 +669,140 @@ export class AuthService {
   }
 
   /**
+   * Persist token revocation in MySQL so logged-out JWTs stay rejected across restarts.
+   */
+  public async revokeTokenInDb(pool: mysql.Pool, token: string, ttlSeconds = 7 * 24 * 3600): Promise<void> {
+    if (!pool || !token || typeof token !== 'string') return;
+    const cleanToken = token.startsWith('Bearer ') ? token.slice(7).trim() : token.trim();
+    if (!cleanToken) return;
+    let expSec = Math.floor(Date.now() / 1000) + ttlSeconds;
+    const parts = cleanToken.split('.');
+    if (parts.length === 3) {
+      try {
+        const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+        const payload = JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
+        if (payload?.exp && Number.isFinite(Number(payload.exp))) {
+          expSec = Math.max(Math.floor(Date.now() / 1000) + 60, Number(payload.exp));
+        }
+      } catch {
+        // Keep default TTL if payload unreadable
+      }
+    }
+    const tokenHash = hashTokenForRevocation(cleanToken);
+    await pool.query(
+      `INSERT INTO \`solar_revoked_tokens\` (\`token_hash\`, \`expires_at\`)
+       VALUES (?, FROM_UNIXTIME(?))
+       ON DUPLICATE KEY UPDATE \`expires_at\` = GREATEST(\`expires_at\`, VALUES(\`expires_at\`))`,
+      [tokenHash, expSec]
+    ).catch(() => {});
+  }
+
+  public async isTokenRevokedInDb(pool: mysql.Pool, token: string): Promise<boolean> {
+    if (!pool || !token || typeof token !== 'string') return false;
+    const cleanToken = token.startsWith('Bearer ') ? token.slice(7).trim() : token.trim();
+    if (!cleanToken) return false;
+    try {
+      const tokenHash = hashTokenForRevocation(cleanToken);
+      const [rows]: any = await pool.query(
+        'SELECT 1 FROM `solar_revoked_tokens` WHERE `token_hash` = ? AND `expires_at` > NOW() LIMIT 1',
+        [tokenHash]
+      );
+      return Array.isArray(rows) && rows.length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Reject fallback JWTs issued prior to the user's latest password change/reset.
+   */
+  public async isJwtIssuedBeforePasswordChange(pool: mysql.Pool, payload: { sub?: string; email?: string; iat?: number }): Promise<boolean> {
+    if (!pool || !payload) return false;
+    const iat = Number(payload.iat || 0);
+    if (!iat) return false;
+    try {
+      const sub = String(payload.sub || '').trim();
+      const email = String(payload.email || '').trim().toLowerCase();
+      const [rows]: any = await pool.query(
+        `SELECT UNIX_TIMESTAMP(\`password_changed_at\`) AS \`pwd_changed_unix\`
+         FROM \`solar_auth_credentials\`
+         WHERE (\`user_id\` = ? OR \`linked_entity_id\` = ? OR LOWER(\`email\`) = ?)
+           AND \`password_changed_at\` IS NOT NULL
+         LIMIT 1`,
+        [sub, sub, email]
+      );
+      const changedUnix = Number(rows?.[0]?.pwd_changed_unix || 0);
+      if (changedUnix > 0 && iat + 1 < changedUnix) {
+        return true;
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+    return false;
+  }
+
+  /**
+   * Revoke all active server sessions for a given user ID, linked entity ID, or email.
+   */
+  public async revokeAllSessionsForUser(pool: mysql.Pool, userIdOrEmail: string): Promise<void> {
+    if (!pool || !userIdOrEmail) return;
+    const clean = String(userIdOrEmail).trim();
+    if (!clean) return;
+    const lower = clean.toLowerCase();
+    const stripped = lower.startsWith('usr-') ? clean.slice(4) : clean;
+    const prefixed = lower.startsWith('usr-') ? clean : `usr-${clean}`;
+    try {
+      const [credRows]: any = await pool.query(
+        `SELECT \`user_id\`, \`email\`, \`linked_entity_id\` FROM \`solar_auth_credentials\`
+         WHERE \`user_id\` IN (?, ?, ?) OR \`linked_entity_id\` IN (?, ?) OR LOWER(\`email\`) = ?`,
+        [clean, stripped, prefixed, clean, stripped, lower]
+      );
+      const sessionRows: any[] = [];
+      const [directRows]: any = await pool.query(
+        `SELECT \`id\` FROM \`solar_auth_sessions\`
+         WHERE \`user_id\` IN (?, ?, ?) OR \`linked_entity_id\` IN (?, ?) OR LOWER(\`email\`) = ?`,
+        [clean, stripped, prefixed, clean, stripped, lower]
+      );
+      if (Array.isArray(directRows)) sessionRows.push(...directRows);
+      if (Array.isArray(credRows)) {
+        for (const c of credRows) {
+          const [extraRows]: any = await pool.query(
+            `SELECT \`id\` FROM \`solar_auth_sessions\` WHERE \`user_id\` = ? OR LOWER(\`email\`) = ?`,
+            [c.user_id, String(c.email || '').toLowerCase()]
+          );
+          if (Array.isArray(extraRows)) sessionRows.push(...extraRows);
+        }
+      }
+      for (const r of sessionRows) {
+        if (r?.id) {
+          await this.revokeTokenInDb(pool, String(r.id)).catch(() => {});
+        }
+      }
+      await pool.query(
+        `DELETE FROM \`solar_auth_sessions\`
+         WHERE \`user_id\` IN (?, ?, ?) OR \`linked_entity_id\` IN (?, ?) OR LOWER(\`email\`) = ?`,
+        [clean, stripped, prefixed, clean, stripped, lower]
+      );
+      if (Array.isArray(credRows)) {
+        for (const c of credRows) {
+          await pool.query(
+            'DELETE FROM `solar_auth_sessions` WHERE `user_id` = ? OR LOWER(`email`) = ?',
+            [c.user_id, String(c.email || '').toLowerCase()]
+          ).catch(() => {});
+        }
+      }
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+
+  /**
    * Destroy server session on logout
    */
   public async destroySession(pool: mysql.Pool, sessionToken: string): Promise<boolean> {
     if (!sessionToken) return true;
     try {
+      await this.revokeTokenInDb(pool, sessionToken);
       await pool.query('DELETE FROM `solar_auth_sessions` WHERE `id` = ?', [sessionToken.trim()]);
       return true;
     } catch {
@@ -671,7 +811,7 @@ export class AuthService {
   }
 
   /**
-   * Securely update password with bcrypt hash
+   * Securely update password with bcrypt hash and invalidate all prior sessions/JWTs
    */
   public async updatePassword(pool: mysql.Pool, userIdOrEmail: string, newPass: string): Promise<boolean> {
     const cleanPass = String(newPass || '').trim();
@@ -681,27 +821,32 @@ export class AuthService {
 
     const passwordHash = await this.hashPassword(cleanPass);
     const idOrEmail = String(userIdOrEmail).trim().toLowerCase();
+    const strippedId = idOrEmail.startsWith('usr-') ? idOrEmail.slice(4) : idOrEmail;
+    const prefixedId = idOrEmail.startsWith('usr-') ? idOrEmail : `usr-${idOrEmail}`;
 
-    // 1. Update solar_auth_credentials
+    // 1. Update solar_auth_credentials (handle user_id, usr- prefix, linked_entity_id, or email)
     await pool.query(`
       UPDATE \`solar_auth_credentials\`
       SET \`password_hash\` = ?, \`password_changed_at\` = NOW()
-      WHERE \`user_id\` = ? OR LOWER(\`email\`) = ?
-    `, [passwordHash, idOrEmail, idOrEmail]);
+      WHERE \`user_id\` IN (?, ?, ?) OR \`linked_entity_id\` IN (?, ?) OR LOWER(\`email\`) = ?
+    `, [passwordHash, idOrEmail, strippedId, prefixedId, idOrEmail, strippedId, idOrEmail]);
 
     // 2. Synchronize to solar_users if exists
     await pool.query(`
       UPDATE \`solar_users\`
       SET \`password\` = ?
-      WHERE \`id\` = ? OR LOWER(\`email\`) = ?
-    `, [passwordHash, idOrEmail, idOrEmail]).catch(() => {});
+      WHERE \`id\` IN (?, ?, ?) OR LOWER(\`email\`) = ?
+    `, [passwordHash, idOrEmail, strippedId, prefixedId, idOrEmail]).catch(() => {});
 
     // 3. Synchronize to solar_customers if exists
     await pool.query(`
       UPDATE \`solar_customers\`
       SET \`password\` = ?
-      WHERE \`id\` = ? OR LOWER(\`email\`) = ?
-    `, [passwordHash, idOrEmail.replace(/^usr-/, ''), idOrEmail]).catch(() => {});
+      WHERE \`id\` IN (?, ?) OR LOWER(\`email\`) = ?
+    `, [passwordHash, strippedId, idOrEmail, idOrEmail]).catch(() => {});
+
+    // 4. Revoke all active sessions for this account
+    await this.revokeAllSessionsForUser(pool, userIdOrEmail);
 
     return true;
   }

@@ -12,8 +12,8 @@
   RewriteCond %{REQUEST_FILENAME} !-f
   RewriteRule ^api(/.*)?$ api/index.php [QSA,L]
 
-  # 2. Route protected /uploads/* paths through PHP auth/IDOR streamer before checking physical disk files
-  RewriteCond %{REQUEST_URI} ^/uploads/(employees|projects|purchase-bills|expense-claims)/.+$ [NC]
+  # 2. Route ALL /uploads/* paths through PHP auth/IDOR streamer before checking physical disk files
+  RewriteCond %{REQUEST_URI} ^/uploads/.+$ [NC]
   RewriteRule ^uploads/(.*)$ api/index.php [QSA,L]
 
   # 3. If the request matches a physical file or directory that exists, serve directly
@@ -82,8 +82,8 @@
   ExpiresByType font/woff "access plus 1 year"
 </IfModule>
 
-# Protect sensitive files, SQL dumps, logs, internal accounting library, and server source files from web access
-<FilesMatch "(?:^accounting\.php$|^\.(?:env|git|cache|htaccess)|(?:\.(?:sql|log|bak|old|orig|ini|sh|md|ts|tsx|cjs|json\.bak)$)|^(?:composer\.(?:json|lock)|package(?:-lock)?\.json)$)">
+# Protect sensitive files, SQL dumps, logs, internal accounting library, credential docs, and server source files from web access
+<FilesMatch "(?:^accounting\.php$|^(?:CREDENTIALS\.txt|DEVELOPMENT_CREDENTIALS\.md|HOSTINGER_DEPLOYMENT\.md|SECURITY_SPEC\.md|\.workforce_cache\.json)$|^\.(?:env|git|cache|htaccess)|(?:\.(?:sql|log|bak|old|orig|ini|sh|md|ts|tsx|cjs|json\.bak)$)|^(?:composer\.(?:json|lock)|package(?:-lock)?\.json)$)">
   <IfModule mod_authz_core.c>
     Require all denied
   </IfModule>

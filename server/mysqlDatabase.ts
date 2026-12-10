@@ -11,8 +11,12 @@ import { authService } from './services/authService';
 import { accountingService } from './services/accountingService';
 import {
   filterExpensesForActor,
+  filterNotificationsForActor,
   filterPayslipsForActor,
+  filterServiceTicketsForActor,
+  sanitizeAclConfigForActor,
   sanitizeEmployeesForActor,
+  sanitizeProjectsForActor,
   sanitizeSettingsForCustomer
 } from './middleware/security';
 import {
@@ -17259,27 +17263,100 @@ class MySqlDatabaseManager {
         ? await this.resolveCanonicalAttendanceEmployee(actor)
         : undefined;
 
+    const actorRoleStr = String(options?.role || actor?.role || '').trim();
+    const [
+      canViewCustomers,
+      canViewLeads,
+      canViewPayments,
+      canViewInvoices,
+      canViewSalesReturns,
+      canViewPurchaseReturns,
+      canViewVendors,
+      canViewPOs,
+      canViewQuotations,
+      canViewSurveys,
+      canViewWarehousesAndStock,
+      canViewStockAudits,
+      canViewAmc,
+      canViewServiceGlobal,
+      canViewProjectFinancials
+    ] = isCustomer
+      ? Array(15).fill(false)
+      : await Promise.all([
+          need('customers')
+            ? Promise.all([
+                this.hasCustomerPermission(actorRoleStr, 'crm.customers.view'),
+                this.hasCustomerCreateFromFinancePermission(actorRoleStr)
+              ]).then(([a, b]) => a || b)
+            : Promise.resolve(false),
+          need('leads')
+            ? this.hasAclPermission(actorRoleStr, ['crm.leads.view', 'crm.leads.manage'], ['Admin', 'Super Admin', 'Project Manager', 'Sales Manager', 'Sales Executive', 'Accountant', 'Site Survey Engineer'])
+            : Promise.resolve(false),
+          need('payments')
+            ? this.hasAclPermission(actorRoleStr, ['finance.view', 'finance.receipts', 'finance.reports', 'reports.customer_ledger'], ['Admin', 'Super Admin', 'Accountant', 'Project Manager', 'Sales Manager'])
+            : Promise.resolve(false),
+          need('sales_invoices')
+            ? this.hasAclPermission(actorRoleStr, ['finance.invoices', 'finance.view', 'finance.reports', 'inventory.sales_returns'], ['Admin', 'Super Admin', 'Accountant', 'Project Manager', 'Sales Manager', 'Sales Executive'])
+            : Promise.resolve(false),
+          need('sales_returns')
+            ? this.hasAclPermission(actorRoleStr, ['finance.view', 'finance.invoices', 'inventory.sales_returns'], ['Admin', 'Super Admin', 'Accountant', 'Project Manager', 'Sales Manager', 'Sales Executive'])
+            : Promise.resolve(false),
+          need('purchase_returns')
+            ? this.hasAclPermission(actorRoleStr, ['finance.vendors', 'inventory.purchase_returns', 'inventory.purchase_orders'], ['Admin', 'Super Admin', 'Accountant', 'Project Manager'])
+            : Promise.resolve(false),
+          need('vendors')
+            ? this.hasAclPermission(actorRoleStr, ['inventory.vendors_manage', 'inventory.purchase_orders', 'finance.vendors', 'finance.view'], ['Admin', 'Super Admin', 'Accountant', 'Project Manager', 'Sales Manager'])
+            : Promise.resolve(false),
+          need('purchase_orders')
+            ? this.hasAclPermission(actorRoleStr, ['inventory.purchase_orders', 'finance.vendors', 'finance.view'], ['Admin', 'Super Admin', 'Accountant', 'Project Manager', 'Sales Manager'])
+            : Promise.resolve(false),
+          need('quotations')
+            ? this.hasAclPermission(actorRoleStr, ['crm.quotations.view', 'crm.quotations.create', 'crm.quotations.approve', 'crm.customers.view', 'finance.view', 'finance.invoices'], ['Admin', 'Super Admin', 'Sales Manager', 'Sales Executive', 'Project Manager', 'Accountant'])
+            : Promise.resolve(false),
+          need('surveys')
+            ? this.hasAclPermission(actorRoleStr, ['survey.submit', 'survey.approve', 'survey.view', 'projects.create', 'projects.edit_specs'], ['Admin', 'Super Admin', 'Project Manager', 'Sales Manager', 'Sales Executive', 'Site Survey Engineer', 'Site Inspector'])
+            : Promise.resolve(false),
+          need('warehouses') || need('stock_movements')
+            ? this.hasAclPermission(actorRoleStr, ['inventory.products_manage', 'inventory.purchase_orders', 'inventory.bom_manage', 'inventory.view', 'projects.stage_checklist'], ['Admin', 'Super Admin', 'Project Manager', 'Accountant', 'Sales Manager', 'Site Inspector'])
+            : Promise.resolve(false),
+          need('stock_audits')
+            ? this.hasAclPermission(actorRoleStr, ['inventory.products_manage', 'inventory.purchase_orders', 'inventory.bom_manage', 'finance.audit'], ['Admin', 'Super Admin', 'Project Manager', 'Accountant'])
+            : Promise.resolve(false),
+          need('amc_contracts')
+            ? this.hasAclPermission(actorRoleStr, ['service.amc_manage', 'service.view', 'crm.customers.view', 'finance.view'], ['Admin', 'Super Admin', 'Service Manager', 'Accountant', 'Sales Manager', 'Project Manager'])
+            : Promise.resolve(false),
+          need('service_tickets')
+            ? this.hasAclPermission(actorRoleStr, ['service.view', 'service.amc_manage', 'service.manage'], ['Admin', 'Super Admin', 'Service Manager', 'Project Manager'])
+            : Promise.resolve(false),
+          need('projects')
+            ? this.hasAclPermission(actorRoleStr, ['finance.view', 'projects.edit_specs', 'projects.create', 'crm.customers.view'], ['Admin', 'Super Admin', 'Project Manager', 'Accountant', 'Sales Manager', 'Sales Executive'])
+            : Promise.resolve(false)
+        ]);
+
     const fetchers: Record<string, () => Promise<any>> = {
-      customers: () => this.getCustomers(),
-      leads: () => (isCustomer ? Promise.resolve([]) : this.getLeads()),
-      projects: () => this.getProjects({ summary: summaryProjects }),
+      customers: () => (isCustomer || canViewCustomers ? this.getCustomers() : Promise.resolve([])),
+      leads: () => (isCustomer || !canViewLeads ? Promise.resolve([]) : this.getLeads()),
+      projects: () =>
+        this.getProjects({ summary: summaryProjects }).then(list =>
+          isCustomer ? list : sanitizeProjectsForActor(list, canViewProjectFinancials, false)
+        ),
       employees: () =>
         isCustomer
           ? Promise.resolve([])
           : this.getEmployees().then(list => (actor ? sanitizeEmployeesForActor(list, actor) : list)),
-      payments: () => this.getPayments(),
+      payments: () => (isCustomer || canViewPayments ? this.getPayments() : Promise.resolve([])),
       expenses: () =>
         isCustomer
           ? Promise.resolve([])
           : this.getExpenses().then(list => (actor ? filterExpensesForActor(list, actor) : list)),
       products: () => this.getProducts(),
       product_packages: () => (isCustomer ? Promise.resolve([]) : this.getProductPackages().catch(() => [])),
-      vendors: () => (isCustomer ? Promise.resolve([]) : this.getVendors()),
-      purchase_orders: () => (isCustomer ? Promise.resolve([]) : this.getPurchaseOrders()),
-      sales_invoices: () => this.getSalesInvoices(),
+      vendors: () => (isCustomer || !canViewVendors ? Promise.resolve([]) : this.getVendors()),
+      purchase_orders: () => (isCustomer || !canViewPOs ? Promise.resolve([]) : this.getPurchaseOrders()),
+      sales_invoices: () => (isCustomer || canViewInvoices ? this.getSalesInvoices() : Promise.resolve([])),
       vendor_sales_invoices: () => (isAdminRole ? this.getVendorSalesInvoices() : Promise.resolve([])),
-      sales_returns: () => (isCustomer ? Promise.resolve([]) : this.getSalesReturns().catch(() => [])),
-      purchase_returns: () => (isCustomer ? Promise.resolve([]) : this.getPurchaseReturns().catch(() => [])),
+      sales_returns: () => (isCustomer || !canViewSalesReturns ? Promise.resolve([]) : this.getSalesReturns().catch(() => [])),
+      purchase_returns: () => (isCustomer || !canViewPurchaseReturns ? Promise.resolve([]) : this.getPurchaseReturns().catch(() => [])),
       attendance: () =>
         isCustomer
           ? Promise.resolve([])
@@ -17289,19 +17366,28 @@ class MySqlDatabaseManager {
           ? Promise.resolve([])
           : this.getPayslips().then(list => (actor ? filterPayslipsForActor(list, actor) : list)),
       holidays: () => this.getHolidays(),
-      quotations: () => this.getQuotations(),
-      surveys: () => this.getSurveys(),
+      quotations: () => (isCustomer || canViewQuotations ? this.getQuotations() : Promise.resolve([])),
+      surveys: () => (isCustomer || canViewSurveys ? this.getSurveys() : Promise.resolve([])),
       boms: () => this.getBOMs(),
-      warehouses: () => (isCustomer ? Promise.resolve([]) : this.getWarehouses()),
-      stock_movements: () => (isCustomer ? Promise.resolve([]) : this.getStockMovements()),
-      stock_audits: () => (isCustomer ? Promise.resolve([]) : this.getStockAudits()),
-      service_tickets: () => this.getServiceTickets(),
-      amc_contracts: () => this.getAMCContracts(),
-      notifications: () => this.getNotifications(),
+      warehouses: () => (isCustomer || !canViewWarehousesAndStock ? Promise.resolve([]) : this.getWarehouses()),
+      stock_movements: () => (isCustomer || !canViewWarehousesAndStock ? Promise.resolve([]) : this.getStockMovements()),
+      stock_audits: () => (isCustomer || !canViewStockAudits ? Promise.resolve([]) : this.getStockAudits()),
+      service_tickets: () =>
+        isCustomer
+          ? this.getServiceTickets()
+          : this.getServiceTickets().then(list => filterServiceTicketsForActor(list, actor, canViewServiceGlobal)),
+      amc_contracts: () => (isCustomer || canViewAmc ? this.getAMCContracts() : Promise.resolve([])),
+      notifications: () =>
+        isCustomer
+          ? this.getNotifications()
+          : this.getNotifications().then(list => filterNotificationsForActor(list, actor)),
       users: () => (isCustomer || !isAdminOrHrRole ? Promise.resolve([]) : this.getUsers()),
       settings: () =>
         this.getSettings().then(s => (isCustomer ? sanitizeSettingsForCustomer(s) : s)),
-      acl_config: () => (isCustomer ? Promise.resolve([]) : this.getAclConfig()),
+      acl_config: () =>
+        isCustomer
+          ? Promise.resolve([])
+          : this.getAclConfig().then(cfg => sanitizeAclConfigForActor(cfg, actor)),
       acl_audit_logs: () => (isCustomer || !isAdminRole ? Promise.resolve([]) : this.getAclAuditLogs())
     };
 

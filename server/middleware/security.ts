@@ -18,8 +18,6 @@ const PRIV_EXPENSE_VIEW_ROLES = new Set([
   'ADMIN',
   'SUPER ADMIN',
   'ACCOUNTANT',
-  'PROJECT MANAGER',
-  'SALES MANAGER',
   'HR MANAGER'
 ]);
 const PRIV_WORKFORCE_HISTORY_ROLES = new Set([
@@ -311,3 +309,90 @@ export function isSelfWorkforceTarget(actor: any, targetId: string): boolean {
   const ids = buildActorIdSet(actor);
   return ids.has(cleanTarget);
 }
+
+/**
+ * Scrub project financial figures (totalValue, receivedInflow) for non-finance field staff
+ * who lack finance/sales/specification read privileges. Customers still see their own contract totals.
+ */
+export function sanitizeProjectsForActor(items: any[], canViewFinancials: boolean, isCustomer = false): any[] {
+  if (!Array.isArray(items)) return [];
+  if (canViewFinancials || isCustomer) {
+    return items;
+  }
+  return items.map((p: any) => {
+    if (!p || typeof p !== 'object') return p;
+    return {
+      ...p,
+      totalValue: null,
+      receivedInflow: null
+    };
+  });
+}
+
+export function isAssignedServiceTicket(ticket: any, actor: any): boolean {
+  if (!ticket || !actor) return false;
+  const actorIds = buildActorIdSet(actor);
+  const techId = String(ticket?.assignedTechnicianId || ticket?.assigned_technician_id || '').trim();
+  if (techId && (actorIds.has(techId) || actorIds.has(techId.toLowerCase()))) {
+    return true;
+  }
+  const actorName = String(actor?.name || '').trim().toLowerCase();
+  const techName = String(ticket?.assignedTechnicianName || ticket?.assigned_technician_name || '').trim().toLowerCase();
+  if (actorName && techName && actorName === techName) {
+    return true;
+  }
+  return false;
+}
+
+export function filterServiceTicketsForActor(items: any[], actor: any, hasGlobalServiceView: boolean): any[] {
+  if (!Array.isArray(items)) return [];
+  if (hasGlobalServiceView) return items;
+  return items.filter(t => isAssignedServiceTicket(t, actor));
+}
+
+export function filterNotificationsForActor(items: any[], actor: any): any[] {
+  if (!Array.isArray(items)) return [];
+  if (!actor) return [];
+  const roleUpper = String(actor.role || '').trim().toUpperCase();
+  if (roleUpper === 'ADMIN' || roleUpper === 'SUPER ADMIN') {
+    return items;
+  }
+  const actorIds = buildActorIdSet(actor);
+  const actorEmail = String(actor?.email || '').trim().toLowerCase();
+  return items.filter((n: any) => {
+    const uid = String(n?.userId || n?.user_id || '').trim();
+    const cid = String(n?.customerId || n?.customer_id || '').trim();
+    if (!uid && !cid) {
+      // System-wide internal broadcast (no customer/user target)
+      return true;
+    }
+    if (uid && (actorIds.has(uid) || actorIds.has(uid.toLowerCase()) || (actorEmail && uid.toLowerCase() === actorEmail))) {
+      return true;
+    }
+    return false;
+  });
+}
+
+/**
+ * Admins receive the full ACL override matrix; non-Admin staff receive only their own role's entry.
+ */
+export function sanitizeAclConfigForActor(items: any[], actor: any): any[] {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const roleUpper = String(actor?.role || '').trim().toUpperCase();
+  if (roleUpper === 'ADMIN' || roleUpper === 'SUPER ADMIN') {
+    return items;
+  }
+  if (!roleUpper || roleUpper === 'CUSTOMER' || roleUpper === 'CLIENT') {
+    return [];
+  }
+  const first = items[0];
+  if (!first || typeof first !== 'object' || Array.isArray(first)) {
+    return [];
+  }
+  const matchedKey = Object.keys(first).find(k => k.trim().toUpperCase() === roleUpper);
+  if (!matchedKey) {
+    return [{}];
+  }
+  return [{ [matchedKey]: first[matchedKey] }];
+}
+

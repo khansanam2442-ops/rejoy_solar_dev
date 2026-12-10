@@ -6239,6 +6239,9 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
             $rows = $pdo->query('SELECT * FROM `solar_expenses` ORDER BY `created_at` DESC')->fetchAll(PDO::FETCH_ASSOC) ?: [];
             $attMap = accFetchExpenseAttachmentsMapPhp($pdo, array_map(fn($r) => $r['id'], $rows));
             $items = array_map(fn($r) => accMapExpenseClaimRowPhp($r, $attMap), $rows);
+            if (function_exists('filterExpensesForActorPhp')) {
+                $items = filterExpensesForActorPhp($items, $actor);
+            }
             echo json_encode(['success' => true, 'count' => count($items), 'data' => $items]);
             exit;
         }
@@ -6297,10 +6300,29 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                 }
 
                 $wasPaidOrPosted = ($existing && ($existing['status'] === 'PAID' || !empty($existing['journal_entry_id'])));
-                $requestedMarkAsPaid = !empty($expPayload['markAsPaid']) || strtoupper(trim((string)($expPayload['status'] ?? ''))) === 'PAID';
+                $reqExpStatusUpper = strtoupper(trim((string)($expPayload['status'] ?? '')));
+                $requestedMarkAsPaid = !empty($expPayload['markAsPaid']) || $reqExpStatusUpper === 'PAID';
                 $shouldPayNow = $wasPaidOrPosted || $requestedMarkAsPaid;
                 $actorRoleUpper = strtoupper(trim((string)($actor['role'] ?? '')));
                 $actorName = trim((string)($actor['name'] ?? ($actor['email'] ?? 'Admin')));
+                $isExpensePriv = in_array($actorRoleUpper, ['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT', 'HR MANAGER'], true);
+
+                if (!$isExpensePriv) {
+                    if ($existing) {
+                        if (function_exists('filterExpensesForActorPhp') && empty(filterExpensesForActorPhp([accMapExpenseClaimRowPhp($existing, [])], $actor))) {
+                            throw new Exception('Forbidden: You can only edit your own expense claims.', 403);
+                        }
+                        $exStUpper = strtoupper(trim((string)($existing['status'] ?? '')));
+                        if (in_array($exStUpper, ['APPROVED', 'PAID'], true)) {
+                            throw new Exception('Forbidden: Approved or disbursed expenses cannot be modified.', 403);
+                        }
+                    }
+                    if ($requestedMarkAsPaid || $reqExpStatusUpper === 'APPROVED') {
+                        throw new Exception('Access denied: You cannot self-approve or mark your own expense as paid.', 403);
+                    }
+                    $expPayload['employeeId'] = $actor['employeeId'] ?? ($actor['id'] ?? '');
+                    $expPayload['employeeName'] = $actor['name'] ?? ($actor['email'] ?? '');
+                }
 
                 if ($shouldPayNow && !in_array($actorRoleUpper, ['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT'], true)) {
                     throw new Exception(
@@ -6532,15 +6554,19 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                 }
 
                 $needsApproval = !empty($settings['require_expense_approval']) && $amt >= floatval($settings['approval_threshold'] ?? 0);
-                $status = $shouldPayNow ? 'PAID' : ((!empty($expPayload['status']) && $expPayload['status'] !== 'PAID') ? (string)$expPayload['status'] : '');
-                if (!$status || ($existing && $existing['status'] === 'REJECTED' && !$shouldPayNow)) {
-                    $status = ($customRequireApproval || $needsApproval) ? 'PENDING_APPROVAL' : 'APPROVED';
+                if (!$isExpensePriv) {
+                    $status = ($reqExpStatusUpper === 'DRAFT') ? 'DRAFT' : 'PENDING_APPROVAL';
+                } else {
+                    $status = $shouldPayNow ? 'PAID' : ((!empty($expPayload['status']) && $expPayload['status'] !== 'PAID') ? (string)$expPayload['status'] : '');
+                    if (!$status || ($existing && $existing['status'] === 'REJECTED' && !$shouldPayNow)) {
+                        $status = ($customRequireApproval || $needsApproval) ? 'PENDING_APPROVAL' : 'APPROVED';
+                    }
                 }
 
                 $nowIso = gmdate('c');
                 $expAcc = !empty($expPayload['expenseAccountId']) ? (string)$expPayload['expenseAccountId'] : (!empty($existing['expense_account_id']) ? (string)$existing['expense_account_id'] : ($requiresEmployee ? 'acc-5040' : 'acc-5050'));
-                $approvedByVal = $shouldPayNow ? ($existing['approved_by'] ?: $actorName) : ($status === 'APPROVED' ? ($existing['approved_by'] ?: ($actorName ?: 'Auto-Approved')) : '');
-                $approvedAtVal = $shouldPayNow ? ($existing['approved_at'] ?: $nowIso) : ($status === 'APPROVED' ? ($existing['approved_at'] ?: $nowIso) : null);
+                $approvedByVal = !$isExpensePriv ? '' : ($shouldPayNow ? ($existing['approved_by'] ?: $actorName) : ($status === 'APPROVED' ? ($existing['approved_by'] ?: ($actorName ?: 'Auto-Approved')) : ''));
+                $approvedAtVal = !$isExpensePriv ? null : ($shouldPayNow ? ($existing['approved_at'] ?: $nowIso) : ($status === 'APPROVED' ? ($existing['approved_at'] ?: $nowIso) : null));
                 $initialBankId = ($selectedBank && !empty($selectedBank['id'])) ? (string)$selectedBank['id'] : ($providedBankId !== '' ? $providedBankId : ($wasPaidOrPosted ? $prevBankId : ''));
                 $settlementMethod = $shouldPayNow ? 'SEPARATE_PAYMENT' : ($existing['settlement_method'] ?? 'NONE');
                 $paidAtVal = $shouldPayNow ? ($existing['paid_at'] ?: $nowIso) : null;

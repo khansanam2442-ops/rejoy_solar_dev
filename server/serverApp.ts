@@ -14,6 +14,7 @@ import { GoogleGenAI } from '@google/genai';
 import { apiRouter, extractSessionToken, isCustomerUser } from './routes/apiRouter';
 import { dbManager } from './mysqlDatabase';
 import { authService } from './services/authService';
+import { accountingService } from './services/accountingService';
 import { isOpaqueSessionToken, isTokenRevoked, verifyToken } from './services/tokenService';
 import { isSelfWorkforceTarget, scrubClientErrorMessage } from './middleware/security';
 
@@ -267,12 +268,16 @@ async function createServerApp(httpServer?: http.Server) {
     await dbManager.ensureConnected().catch(() => false);
     const pool = dbManager.getPool();
     if (pool) {
+      if (await authService.isTokenRevokedInDb(pool, token).catch(() => false)) return null;
       const val = await authService.validateSession(pool, token).catch(() => ({ valid: false, user: null, reason: undefined }));
       if (val.valid && val.user) return val.user;
       if (val.reason === 'DISABLED' || val.reason === 'EXPIRED' || isOpaqueSessionToken(token)) return null;
     }
     const jwtVal = verifyToken(token);
     if (jwtVal.valid && jwtVal.payload) {
+      if (pool && (await authService.isJwtIssuedBeforePasswordChange(pool, jwtVal.payload).catch(() => false))) {
+        return null;
+      }
       const user = await dbManager.findUserByIdOrEmail(jwtVal.payload.sub || jwtVal.payload.email).catch(() => null);
       if (user && isAccountDisabled(user.status)) return null;
       return user;
@@ -294,7 +299,7 @@ async function createServerApp(httpServer?: http.Server) {
       }
 
       const relPath = decodeURIComponent(req.path || '').replace(/\\/g, '/');
-      if (relPath.includes('..')) {
+      if (relPath.includes('..') || relPath.includes('\0')) {
         res.status(400).json({ success: false, error: 'Invalid file path.' });
         return;
       }
@@ -304,8 +309,12 @@ async function createServerApp(httpServer?: http.Server) {
         return;
       }
 
+      const projectMatch = relPath.match(/^\/projects\/([^/]+)\//i);
+      const empMatch = relPath.match(/^\/employees\/([^/]+)\/([^/]+)\//i);
+      const poMatch = relPath.match(/^\/purchase-bills\/([^/]+)\//i);
+      const claimMatch = relPath.match(/^\/expense-claims\/([^/]+)\//i);
+
       if (isCustomerUser(actor)) {
-        const projectMatch = relPath.match(/^\/projects\/([^/]+)\//);
         if (!projectMatch) {
           res.status(403).json({ success: false, error: 'Forbidden: Customer accounts cannot access internal files.' });
           return;
@@ -325,27 +334,53 @@ async function createServerApp(httpServer?: http.Server) {
           res.status(403).json({ success: false, error: 'Forbidden: You do not have permission to access this project file.' });
           return;
         }
-      } else {
-        const empMatch = relPath.match(/^\/employees\/([^/]+)\/([^/]+)\//i);
-        if (empMatch) {
-          const targetEmpId = empMatch[1];
-          const category = empMatch[2].toLowerCase();
-          if (category === 'documents') {
-            const roleUpper = String(actor.role || '').trim().toUpperCase();
-            const isPriv = ['ADMIN', 'SUPER ADMIN', 'HR MANAGER'].includes(roleUpper);
-            const actorCandidates = [actor.id, actor.userId, actor.employeeId]
-              .filter(Boolean)
-              .flatMap((v) => {
-                const raw = String(v).trim();
-                const san = raw.replace(/[^a-zA-Z0-9_-]/g, '_');
-                return raw === san ? [raw] : [raw, san];
-              });
-            if (!isPriv && !actorCandidates.includes(targetEmpId)) {
-              res.status(403).json({ success: false, error: 'Forbidden: Insufficient permissions to access employee documents.' });
-              return;
-            }
+      } else if (projectMatch) {
+        // Internal staff with active session can access project files
+      } else if (empMatch) {
+        const targetEmpId = empMatch[1];
+        const category = empMatch[2].toLowerCase();
+        if (category !== 'profile') {
+          const roleUpper = String(actor.role || '').trim().toUpperCase();
+          const isPriv = ['ADMIN', 'SUPER ADMIN', 'HR MANAGER'].includes(roleUpper);
+          const actorCandidates = [actor.id, actor.userId, actor.employeeId]
+            .filter(Boolean)
+            .flatMap((v) => {
+              const raw = String(v).trim();
+              const san = raw.replace(/[^a-zA-Z0-9_-]/g, '_');
+              return raw === san ? [raw] : [raw, san];
+            });
+          if (!isPriv && !actorCandidates.includes(targetEmpId)) {
+            res.status(403).json({ success: false, error: 'Forbidden: Insufficient permissions to access employee documents.' });
+            return;
           }
         }
+      } else if (poMatch) {
+        const canAccessPo = await dbManager.hasAclPermission(
+          actor.role,
+          ['inventory.purchase_orders', 'finance.vendors', 'finance.view'],
+          ['Admin', 'Super Admin', 'Accountant', 'Project Manager', 'Sales Manager']
+        );
+        if (!canAccessPo) {
+          res.status(403).json({ success: false, error: 'Forbidden: Insufficient permissions to access purchase bill files.' });
+          return;
+        }
+      } else if (claimMatch) {
+        const claimId = claimMatch[1];
+        const pool = dbManager.getPool();
+        if (!pool) {
+          res.status(503).json({ success: false, error: 'Database unavailable to verify expense claim access.' });
+          return;
+        }
+        try {
+          await accountingService.assertCanAccessExpenseClaim(pool, claimId, actor, false);
+        } catch (aclErr: any) {
+          const code = typeof aclErr?.statusCode === 'number' ? aclErr.statusCode : 403;
+          res.status(code).json({ success: false, error: aclErr?.message || 'Forbidden: Cannot access this expense attachment.' });
+          return;
+        }
+      } else {
+        res.status(403).json({ success: false, error: 'Forbidden: Access to this upload directory is restricted.' });
+        return;
       }
 
       res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -1221,6 +1256,10 @@ async function createServerApp(httpServer?: http.Server) {
     let user: any = null;
     const pool = dbManager.getPool();
     if (pool) {
+      if (await authService.isTokenRevokedInDb(pool, token).catch(() => false)) {
+        res.status(401).json({ success: false, message: 'Session has been revoked. Please log in.' });
+        return null;
+      }
       const val = await authService.validateSession(pool, token).catch(() => ({ valid: false, user: null, reason: undefined }));
       if (val.valid && val.user) user = val.user;
       else if (val.reason === 'DISABLED') {
@@ -1234,6 +1273,10 @@ async function createServerApp(httpServer?: http.Server) {
     if (!user) {
       const jwtVal = verifyToken(token);
       if (jwtVal.valid && jwtVal.payload) {
+        if (pool && (await authService.isJwtIssuedBeforePasswordChange(pool, jwtVal.payload).catch(() => false))) {
+          res.status(401).json({ success: false, message: 'Session invalidated after password change. Please log in.' });
+          return null;
+        }
         user = await dbManager.findUserByIdOrEmail(jwtVal.payload.sub || jwtVal.payload.email).catch(() => null);
       }
     }
@@ -1574,13 +1617,15 @@ async function createServerApp(httpServer?: http.Server) {
     }
     console.log(`[Production Server] Serving dist from: ${distPath}`);
 
-    // Block static access to server bundles, source maps, PHP scripts, SQL dumps, dotfiles, or logs inside dist/
+    // Block static access to server bundles, source maps, PHP scripts, SQL dumps, dotfiles, credential docs, or logs inside dist/
     app.use((req, res, next) => {
       const cleanReqPath = (req.path || '').toLowerCase();
       if (
         cleanReqPath.startsWith('/api/') ||
         cleanReqPath === '/api' ||
         cleanReqPath.startsWith('/server.') ||
+        cleanReqPath === '/credentials.txt' ||
+        cleanReqPath.endsWith('/credentials.txt') ||
         /\/\./.test(cleanReqPath) ||
         /\.(sql|php|cjs|map|ts|md|bak|log|env|ini|sh)$/i.test(cleanReqPath)
       ) {
